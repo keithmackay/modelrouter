@@ -27,7 +27,8 @@ async fn image_generations_inner(
     headers: axum::http::HeaderMap,
     Json(body): Json<Value>,
 ) -> Result<Response, ApiError> {
-    use crate::db::repositories::{costs::CostRepository, prompts::PromptRepository};
+    use crate::api::ledger::record_usage;
+    use crate::db::repositories::prompts::PromptRepository;
 
     crate::api::routes::reject_experiment_header(
         "/v1/images/generations",
@@ -129,11 +130,16 @@ async fn image_generations_inner(
     let state_clone = state.clone();
     let model_clone = model.clone();
     let provider_clone = provider_name.clone();
+    let request_fingerprint = crate::router::cache::request_fingerprint(
+        crate::db::models::CallKind::Image.as_str(),
+        &model,
+        &body,
+    );
     let user_id = user.id;
     let api_key_id = user.api_key_id;
     let user_project = attribution.project_or(user.api_key_project.clone());
 
-    tokio::spawn(async move {
+    crate::api::background::spawn(async move {
         let prompt = NewPrompt {
             user_id,
             session_id: None,
@@ -187,8 +193,11 @@ async fn image_generations_inner(
                     experiment_variant: None,
                     call_kind: crate::db::models::CallKind::Image,
                     tokens_estimated: false,
+                    cache_read_tokens: 0,
+                    cache_write_tokens: 0,
+                    request_fingerprint: Some(request_fingerprint),
                 };
-                if let Err(e) = CostRepository::create(&*state_clone.db, ledger).await {
+                if let Err(e) = record_usage(&*state_clone.db, &state_clone.callbacks, ledger).await {
                     tracing::error!("Failed to record image cost: {}", e);
                 }
         }

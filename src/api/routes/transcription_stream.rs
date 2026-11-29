@@ -519,7 +519,7 @@ impl Session {
         let correlation = self.attribution.correlation_id.clone();
         let tags = self.attribution.tags_json();
         let provider = self.provider.clone();
-        tokio::spawn(async move {
+        crate::api::background::spawn(async move {
             let prompt = NewPrompt {
                 user_id,
                 session_id: None,
@@ -571,6 +571,11 @@ impl Session {
                 experiment_variant: None,
                 call_kind: CallKind::Audio,
                 tokens_estimated: estimated,
+                // A live session has no request body to fingerprint: the audio
+                // arrives as frames over its lifetime.
+                request_fingerprint: None,
+                cache_read_tokens: 0,
+                cache_write_tokens: 0,
             };
             if let Err(e) = CostRepository::create(&*db, ledger).await {
                 tracing::error!("Failed to record transcription session cost: {e}");

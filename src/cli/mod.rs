@@ -14,6 +14,10 @@ use crate::report::formatter::{print_rows, OutputFormat};
 /// until this deadline, then forces exit.
 /// After the drain grace has elapsed (or in-flight work reached zero), how
 /// long to give hyper to close connections before exiting regardless.
+/// Ceiling on waiting for post-response writes (ledger and prompt rows)
+/// after the drain. Each is one or two store round trips; this only bites
+/// when the store is unreachable.
+const BACKGROUND_FLUSH_SECS: u64 = 30;
 const FORCE_EXIT_AFTER_DRAIN_SECS: u64 = 5;
 
 // ── Service install/uninstall ─────────────────────────────────────────────────
@@ -426,20 +430,26 @@ pub async fn run_with_extensions(cli: Cli, extensions: crate::extensions::Extens
                     // bootstrap, the first requests) instead of competing with it.
                     tokio::time::sleep(std::time::Duration::from_secs(5 * 60)).await;
                     loop {
+                        // One replica per tick: the purges are idempotent, but
+                        // N replicas deleting the same rows every hour is N
+                        // times the load for nothing.
                         let retention_days = tick_storage.load().prompt_retention_days;
-                        crate::db::retention::run_retention_tick(
-                            &*tick_db,
-                            &*tick_db,
-                            &*tick_prompt_db,
-                            retention_days,
-                            chrono::Utc::now(),
-                        )
-                        .await;
-                        crate::db::retention::run_table_retention_tick(
-                            &*tick_db,
-                            &tick_retention,
-                            chrono::Utc::now(),
-                        )
+                        crate::db::repositories::maintenance::with_job_lock(&*tick_db, "retention", async {
+                            crate::db::retention::run_retention_tick(
+                                &*tick_db,
+                                &*tick_db,
+                                &*tick_prompt_db,
+                                retention_days,
+                                chrono::Utc::now(),
+                            )
+                            .await;
+                            crate::db::retention::run_table_retention_tick(
+                                &*tick_db,
+                                &tick_retention,
+                                chrono::Utc::now(),
+                            )
+                            .await;
+                        })
                         .await;
                         tokio::time::sleep(std::time::Duration::from_secs(60 * 60)).await;
                     }
@@ -604,15 +614,8 @@ pub async fn run_with_extensions(cli: Cli, extensions: crate::extensions::Extens
                     }
                     // Load DB-registered webhooks
                     for row in db_webhooks {
-                        let events: Vec<String> = serde_json::from_str(&row.events).unwrap_or_default();
                         backends.push(Box::new(crate::callbacks::webhook::WebhookBackend::new(
-                            crate::callbacks::webhook::WebhookBackendConfig {
-                                name: row.name,
-                                url: row.url,
-                                events,
-                                secret_header_name: row.secret_header_name,
-                                secret_header_value: row.secret_header_value,
-                            },
+                            crate::callbacks::webhook::WebhookBackendConfig::from_row(row),
                         )));
                     }
                     Arc::new(crate::callbacks::CallbackDispatcher::new(backends))
@@ -728,6 +731,35 @@ pub async fn run_with_extensions(cli: Cli, extensions: crate::extensions::Extens
                 });
             }
 
+            // Usage-webhook outbox. Every replica leases due rows and POSTs
+            // them. A crash leaves the row; the lease expires and another
+            // replica (or this one, after it starts again) retries. Delivered
+            // rows are deleted after the retention window.
+            {
+                let tick_db = state.db.clone();
+                tokio::spawn(async move {
+                    let worker = format!("mr-{}-{}", std::process::id(), uuid::Uuid::new_v4());
+                    let client = reqwest::Client::builder()
+                        .timeout(std::time::Duration::from_secs(10))
+                        .redirect(reqwest::redirect::Policy::none())
+                        .build()
+                        .expect("a client with a timeout and no redirects always builds");
+                    let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
+                    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                    let mut next_purge = tokio::time::Instant::now();
+                    loop {
+                        interval.tick().await;
+                        crate::callbacks::outbox::drain_once(&*tick_db, &worker, &client).await;
+                        if next_purge.elapsed() >= std::time::Duration::from_secs(60 * 60) {
+                            if let Err(e) = crate::callbacks::outbox::purge_delivered(&*tick_db).await {
+                                tracing::warn!(error = %e, "webhook outbox purge failed");
+                            }
+                            next_purge = tokio::time::Instant::now();
+                        }
+                    }
+                });
+            }
+
             // Background sweeper for session affinity TTL eviction
             {
                 let affinity = state.session_affinity.clone();
@@ -753,15 +785,23 @@ pub async fn run_with_extensions(cli: Cli, extensions: crate::extensions::Extens
             if let Some(ref cfg_path) = config_path {
                 let loader = crate::config::loader::SettingsLoader::new(cfg_path.clone());
                 let live = live_settings.clone();
+                let mut watcher = crate::config::loader::ReloadWatcher::seeded(
+                    std::fs::read(loader.path()).ok(),
+                );
                 tokio::spawn(async move {
+                    use crate::config::loader::ReloadOutcome;
                     loop {
                         tokio::time::sleep(tokio::time::Duration::from_secs(30)).await;
-                        match loader.load() {
-                            Ok(new_settings) => {
-                                live.store(Arc::new(new_settings));
+                        match watcher.tick(std::fs::read(loader.path()), || loader.load()) {
+                            ReloadOutcome::Unchanged => {}
+                            ReloadOutcome::Reloaded(new_settings) => {
+                                live.store(Arc::new(*new_settings));
                                 tracing::info!("config hot-reloaded");
                             }
-                            Err(e) => tracing::warn!("config reload failed: {e}"),
+                            ReloadOutcome::Failed { error, report: true } => {
+                                tracing::warn!("config reload failed: {error}")
+                            }
+                            ReloadOutcome::Failed { report: false, .. } => {}
                         }
                     }
                 });
@@ -799,6 +839,7 @@ pub async fn run_with_extensions(cli: Cli, extensions: crate::extensions::Extens
             // the grace elapses; every clock here starts at the SIGNAL, never
             // at startup.
             let grace_secs = settings.shutdown_grace_secs();
+            let drain_delay_secs = settings.server.drain_delay_secs;
             let (signal_tx, signal_rx) = tokio::sync::oneshot::channel::<usize>();
             let drain = readiness.clone();
             let serve_future = axum::serve(
@@ -807,6 +848,13 @@ pub async fn run_with_extensions(cli: Cli, extensions: crate::extensions::Extens
             )
             .with_graceful_shutdown(async move {
                 shutdown_signal().await;
+                if drain_delay_secs > 0 {
+                    // Readiness goes 503 now; keep serving while the load
+                    // balancers notice and stop sending traffic here.
+                    drain.begin_stopping();
+                    tracing::info!(drain_delay_secs, "stopping: not ready, still admitting requests");
+                    tokio::time::sleep(tokio::time::Duration::from_secs(drain_delay_secs)).await;
+                }
                 drain.begin_drain();
                 let waiting_for = drain.in_flight();
                 tracing::info!(in_flight = waiting_for, grace_secs, "draining");
@@ -846,6 +894,23 @@ pub async fn run_with_extensions(cli: Cli, extensions: crate::extensions::Extens
                         FORCE_EXIT_AFTER_DRAIN_SECS
                     );
                 }
+            }
+            // Ledger, prompt and cache writes spawned after each response:
+            // the runtime drops them on return, losing rows of spend.
+            let pending = crate::api::background::pending();
+            if pending > 0 {
+                tracing::info!(pending, "waiting for post-response writes");
+            }
+            let left = crate::api::background::wait_idle(std::time::Duration::from_secs(
+                BACKGROUND_FLUSH_SECS,
+            ))
+            .await;
+            if left > 0 {
+                tracing::warn!(
+                    left,
+                    "post-response writes still pending {}s after the drain; exiting without them",
+                    BACKGROUND_FLUSH_SECS
+                );
             }
         }
         Commands::Cache(cache_args) => {
@@ -1333,6 +1398,30 @@ pub async fn run_with_extensions(cli: Cli, extensions: crate::extensions::Extens
                         window: if window == "alltime" { "all".to_string() } else { window },
                     };
                     report_compare(db, &settings, &query, format).await?;
+                }
+                ReportCommands::Duplicates {
+                    correlation_id_prefix, tag, project, user, limit, window, format,
+                } => {
+                    let (tag_key, tag_value) = match tag {
+                        None => (None, None),
+                        Some(raw) => {
+                            let (k, v) = raw.split_once('=').ok_or_else(|| {
+                                anyhow::anyhow!("--tag must be in KEY=VALUE form, got '{}'", raw)
+                            })?;
+                            (Some(k.to_string()), Some(v.to_string()))
+                        }
+                    };
+                    let query = crate::api::admin::duplicates::DuplicatesQuery {
+                        // `alltime` is the CLI's spelling of the API's `all`.
+                        window: if window == "alltime" { "all".to_string() } else { window },
+                        correlation_id_prefix,
+                        tag_key,
+                        tag_value,
+                        project,
+                        user,
+                        limit,
+                    };
+                    report_duplicates(&*db, &query, format).await?;
                 }
                 ReportCommands::Usage {
                     total, subtotal, detail,
@@ -2142,7 +2231,14 @@ pub async fn run_with_extensions(cli: Cli, extensions: crate::extensions::Extens
                         );
                     }
                 }
-                WebhookCommands::Add { name, url, events, secret_header_name, secret_header_value } => {
+                WebhookCommands::Add { name, url, events, secret_header_name, secret_header_value, signing_secret_env } => {
+                    let signing_secret = match signing_secret_env {
+                        Some(var) => match std::env::var(&var) {
+                            Ok(v) if !v.trim().is_empty() => Some(v),
+                            _ => anyhow::bail!("--signing-secret-env names {var}, which is unset or empty"),
+                        },
+                        None => None,
+                    };
                     let events_json = if events.starts_with('[') {
                         events
                     } else {
@@ -2157,6 +2253,7 @@ pub async fn run_with_extensions(cli: Cli, extensions: crate::extensions::Extens
                         events: events_json,
                         secret_header_name,
                         secret_header_value,
+                        signing_secret,
                     }).await?;
                     println!("Created webhook id={} name={} url={}", w.id, w.name, w.url);
                     println!("Restart the server for this webhook to take effect.");
@@ -2293,6 +2390,79 @@ async fn report_compare(
         Err(e) if e.kind() != std::io::ErrorKind::BrokenPipe => Err(e.into()),
         _ => Ok(()),
     }
+}
+
+async fn report_duplicates(
+    db: &dyn crate::api::app::DatabaseProvider,
+    query: &crate::api::admin::duplicates::DuplicatesQuery,
+    format: OutputFormat,
+) -> anyhow::Result<()> {
+    let report = crate::api::admin::duplicates::build_report(db, query)
+        .await
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    // Like `print_rows`: a closed pipe (`| head`) is not an error.
+    match write_duplicates(&report, format, &mut std::io::stdout()) {
+        Err(e) if e.kind() != std::io::ErrorKind::BrokenPipe => Err(e.into()),
+        _ => Ok(()),
+    }
+}
+
+/// Render the duplicates report: the full JSON document (identical to the
+/// endpoint's) or a group-per-row table/CSV, the totals as a trailing line in
+/// table form. The fingerprint is printed whole in every form, since it is
+/// what an operator searches the ledger by.
+fn write_duplicates(
+    report: &crate::api::admin::duplicates::DuplicatesReport,
+    format: OutputFormat,
+    out: &mut impl std::io::Write,
+) -> std::io::Result<()> {
+    use crate::report::formatter::write_rows;
+
+    if matches!(format, OutputFormat::Json) {
+        return writeln!(out, "{}", serde_json::to_string_pretty(report)?);
+    }
+    let table = matches!(format, OutputFormat::Table);
+    write_rows(
+        &report.groups,
+        &[
+            "Fingerprint", "Model", "Kind", "Requests", "Cache Hits", "Cost (USD)",
+            "Saved (USD)", "First", "Last", "Correlation Ids",
+        ],
+        |g| {
+            vec![
+                g.request_fingerprint.clone(),
+                g.model.clone(),
+                crate::db::models::CallKind::label(&g.call_kind).to_string(),
+                g.requests.to_string(),
+                g.cache_hits.to_string(),
+                format!("{:.4}", g.cost_usd),
+                format!("{:.4}", g.saved_usd),
+                g.first_at.clone(),
+                g.last_at.clone(),
+                g.correlation_ids.join(" "),
+            ]
+        },
+        format,
+        out,
+    )?;
+    if table {
+        let t = &report.totals;
+        writeln!(
+            out,
+            "{} repeated request{} in {} group{} (window: {}; {} repeat{}, {} from cache, {:.4} USD spent, {:.4} USD saved)",
+            t.requests,
+            if t.requests == 1 { "" } else { "s" },
+            t.groups,
+            if t.groups == 1 { "" } else { "s" },
+            report.window,
+            t.repeats,
+            if t.repeats == 1 { "" } else { "s" },
+            t.cache_hits,
+            t.cost_usd,
+            t.saved_usd,
+        )?;
+    }
+    Ok(())
 }
 
 /// Render a comparison: the full JSON document (identical to the endpoint's)
@@ -2599,6 +2769,9 @@ mod attribution_cli_tests {
                 experiment_variant: None,
                 call_kind: crate::db::models::CallKind::Chat,
                 tokens_estimated: false,
+                cache_read_tokens: 0,
+                cache_write_tokens: 0,
+                request_fingerprint: None,
             },
         )
         .await
@@ -2740,6 +2913,9 @@ mod tests {
                 experiment_variant: None,
                 call_kind: crate::db::models::CallKind::Chat,
                 tokens_estimated: false,
+                cache_read_tokens: 0,
+                cache_write_tokens: 0,
+                request_fingerprint: None,
             }).await.unwrap();
             PromptRepository::create(&db, NewPrompt {
                 user_id: 1, session_id: None, request_model: model.into(), routed_model: model.into(),
@@ -2843,6 +3019,9 @@ mod tests {
                 experiment_variant: None,
                 call_kind: crate::db::models::CallKind::Chat,
                 tokens_estimated: false,
+                cache_read_tokens: 0,
+                cache_write_tokens: 0,
+                request_fingerprint: None,
             }).await.unwrap();
             PromptRepository::create(&db, NewPrompt {
                 user_id: 1, session_id: None, request_model: model.into(), routed_model: model.into(),
@@ -2906,6 +3085,9 @@ mod tests {
                 experiment_variant: Some(variant.into()),
                 call_kind: crate::db::models::CallKind::Chat,
                 tokens_estimated: false,
+                cache_read_tokens: 0,
+                cache_write_tokens: 0,
+                request_fingerprint: None,
             }).await.unwrap();
             PromptRepository::create(&db, NewPrompt {
                 user_id: 1, session_id: None, request_model: "m".into(), routed_model: "m".into(),
@@ -4004,5 +4186,91 @@ mod experiment_cli_tests {
             RunPage::parse(Some("0"), None).unwrap_err(),
             "limit must be an integer between 1 and 1000"
         );
+    }
+}
+
+#[cfg(test)]
+mod duplicates_report_tests {
+    use super::*;
+    use crate::api::admin::duplicates::{build_report, DuplicatesQuery};
+    use crate::db::models::NewCostLedgerEntry;
+    use crate::db::repositories::costs::CostRepository;
+
+    async fn seeded_db() -> crate::db::sqlite::SqliteDb {
+        let db = crate::db::sqlite::SqliteDb::connect(":memory:").await.unwrap();
+        sqlx::migrate!("./migrations").run(&db.pool).await.unwrap();
+        crate::db::repositories::users::UserRepository::create(
+            &db,
+            crate::db::models::NewUser { name: "u".into(), email: None },
+        )
+        .await
+        .unwrap();
+        for (fp, run) in [("fp-1", "run-a"), ("fp-1", "run-b"), ("fp-2", "run-a")] {
+            CostRepository::create(&db, NewCostLedgerEntry {
+                user_id: 1, prompt_id: None, model: "m".into(), provider: "p".into(),
+                project: None, tokens_in: 10, tokens_out: 20, cost_usd: 0.5, api_key_id: None,
+                attribution_correlation_id: Some(run.into()), attribution_tags: "{}".into(),
+                experiment_id: None,
+                experiment_variant: None,
+                call_kind: crate::db::models::CallKind::Chat,
+                tokens_estimated: false,
+                request_fingerprint: Some(fp.into()),
+                cache_read_tokens: 0,
+                cache_write_tokens: 0,
+            }).await.unwrap();
+        }
+        db
+    }
+
+    fn query() -> DuplicatesQuery {
+        DuplicatesQuery { window: "all".into(), ..Default::default() }
+    }
+
+    #[tokio::test]
+    async fn json_output_is_the_endpoint_document() {
+        let db = seeded_db().await;
+        let report = build_report(&db, &query()).await.unwrap();
+        let mut out = Vec::new();
+        write_duplicates(&report, OutputFormat::Json, &mut out).unwrap();
+        let printed: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(printed, serde_json::to_value(&report).unwrap());
+        assert_eq!(printed["groups"][0]["request_fingerprint"], "fp-1");
+        assert_eq!(printed["groups"][0]["requests"], 2);
+        assert_eq!(printed["totals"]["repeats"], 1);
+    }
+
+    #[tokio::test]
+    async fn table_lists_the_group_whole_and_ends_with_the_totals() {
+        let db = seeded_db().await;
+        let report = build_report(&db, &query()).await.unwrap();
+        let mut out = Vec::new();
+        write_duplicates(&report, OutputFormat::Table, &mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("fp-1"), "{text}");
+        assert!(!text.contains("fp-2"), "a fingerprint seen once is not listed: {text}");
+        assert!(text.contains("run-a run-b"), "{text}");
+        assert!(text.contains("2 repeated requests in 1 group (window: all; 1 repeat, 0 from cache, 1.0000 USD spent, 0.0000 USD saved)"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn csv_carries_the_header_and_one_row_per_group() {
+        let db = seeded_db().await;
+        let report = build_report(&db, &query()).await.unwrap();
+        let mut out = Vec::new();
+        write_duplicates(&report, OutputFormat::Csv, &mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines[0], "Fingerprint,Model,Kind,Requests,Cache Hits,Cost (USD),Saved (USD),First,Last,Correlation Ids");
+        assert_eq!(lines.len(), 2);
+        assert!(lines[1].starts_with("fp-1,m,chat,2,0,1.0000,0.0000,"), "{}", lines[1]);
+    }
+
+    #[tokio::test]
+    async fn an_invalid_query_is_the_validation_message() {
+        let db = seeded_db().await;
+        let err = report_duplicates(&db, &DuplicatesQuery { window: "yearly".into(), ..Default::default() }, OutputFormat::Table)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("window must be one of"), "{err}");
     }
 }

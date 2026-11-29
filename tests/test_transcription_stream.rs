@@ -186,6 +186,8 @@ async fn a_session_streams_segments_and_is_metered_in_audio_seconds() {
     assert_eq!(rows[0].model, format!("{PROVIDER}/{MODEL}"));
     assert_eq!(rows[0].provider, PROVIDER);
     assert_eq!(rows[0].tokens_in, 2);
+    assert_eq!(rows[0].cache_read_tokens, 0);
+    assert_eq!(rows[0].cache_write_tokens, 0);
     assert!((rows[0].cost_usd - 0.02).abs() < 1e-9, "{}", rows[0].cost_usd);
     assert_eq!(rows[0].project.as_deref(), Some("proj-1"));
     assert_eq!(rows[0].call_kind, CallKind::Audio.as_str());

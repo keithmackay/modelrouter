@@ -1,7 +1,7 @@
 # modelrouter
 
 ![Release](https://img.shields.io/github/actions/workflow/status/keithmackay/modelrouter/release.yml?label=release)
-![Version](https://img.shields.io/badge/version-0.1.1-blue)
+![Version](https://img.shields.io/badge/version-0.2.0-blue)
 ![License](https://img.shields.io/badge/license-MIT-green)
 ![Rust](https://img.shields.io/badge/rust-2021-orange)
 
@@ -39,7 +39,7 @@ Point your existing OpenAI SDK at modelrouter instead of `api.openai.com`. It au
 - **Embedding failover with width verification** — `/v1/embeddings` walks the same fallback chains as completions, and a `dimensions` request is verified against what the provider returned, so failing over between models of different widths can never corrupt a vector store
 - **Multi-scope budget enforcement** — set monthly or fixed date-range limits at the global (org-wide), project, user, or group level; any limit hit blocks the request before it reaches the upstream
 - **Admin dashboard** — web UI at `/admin` with usage stats, failures, audit log, and full management pages for users, API keys, groups, budgets, and webhooks
-- **Webhook callbacks** — register outbound webhooks via admin UI or CLI (`modelrouter webhook add`) that fire JSON POSTs after each completion; wire Datadog, Slack, or any HTTP endpoint; takes effect on next restart
+- **Webhook callbacks** — register outbound webhooks via admin UI or CLI (`modelrouter webhook add`) that fire JSON POSTs after each completion, and a `usage` event for every metered call (streamed, cached or not, any endpoint) carrying its attribution, tokens and cost; optional HMAC-SHA256 signing, timeouts and retries; a `usage` delivery is stored before it is sent, so a restart keeps it; wire Datadog, Slack, a downstream coordinator or any HTTP endpoint
 - **Response cache** — identical eligible requests (deterministic completions and search queries) are served from an in-memory or Redis store at zero provider cost; hits are metered with `cache_hit` and zero spend, and cache-hit % is a first-class metric on `/admin/cache` and the cost page
 - **Controlled experiments** — create an experiment with named variants, put `x-modelrouter-experiment: <id>[:<label>]` on each chat completion, report outcomes with `POST /v1/feedback`, and read per-variant and per-run cost, tokens, turns, latency, failures and outcomes back as JSON, from the CLI, or on `/admin/experiments`; bound requests are pinned to their variant's priced model with no downgrade, pool, cache or fallback
 - **Request cost attribution** — tag any metered call with your own correlation id and free-form tags (`attribution` in the request body, or `X-Attribution-*` headers); the router persists them on the prompt and cost-ledger rows and reports spend *and* cache savings per tag, so a consuming app can drop its own cost accounting. Attribution never affects routing or the cache key
@@ -335,7 +335,7 @@ SQLite is the default and right for one replica. Set `database.postgres_url` to 
 postgres_url = "postgres://modelrouter:secret@db.internal:5432/modelrouter"
 ```
 
-Still SQLite-only in this release: the `report` and `audit` CLI subcommands and the dashboard's hook statistics. On PostgreSQL they print `not available on the postgres backend yet` instead of a database error. To prove the backend against a real server locally:
+`report`, `audit`, and the dashboard's hook statistics read the same store as `serve`. On PostgreSQL that is the PostgreSQL database; they no longer stop with `not available on the postgres backend yet`. To prove the backend against a real server locally:
 
 ```bash
 MODELROUTER_TEST_POSTGRES_URL=postgres://user:pass@localhost/modelrouter_test \
@@ -392,7 +392,7 @@ curl http://localhost:8080/health   # → {"status":"ok"}
 modelrouter serve --check-config
 ```
 
-Runs the startup checks and exits without binding a port: config parses, every configured provider's feature is compiled in, the signing secret is set, the OIDC role is valid, the database opens (applied and pending migrations are counted, none are applied), the prompt-log database opens when configured, and every chat provider adapter builds. No provider is called. Each line prints `ok` or `FAIL` with the cause; the exit code is 1 if anything failed. Use it as a pre-start job for a new image, or in CI against a candidate config. `modelrouter --version` works with no config at all.
+Runs the startup checks and exits without binding a port: config parses, every configured provider's feature is compiled in, the signing secret is set, the OIDC role is valid, the database `serve` would use opens (PostgreSQL when `database.postgres_url` is set, else the SQLite file; applied and pending migrations are counted, none are applied), the prompt-log database opens when configured, and every chat provider adapter builds. No provider is called. Each line prints `ok` or `FAIL` with the cause; the exit code is 1 if anything failed. Use it as a pre-start job for a new image, or in CI against a candidate config. `modelrouter --version` works with no config at all.
 
 ### 3. Create the first superadmin
 
@@ -955,7 +955,7 @@ Suggested timings, as the Helm chart ships them:
 
 `/health/deep` (below) makes real provider calls and is for operators, not probes.
 
-**Graceful drain.** On SIGTERM or SIGINT the router flips `/health/ready` to 503 with `{"part":"draining"}`, keeps the listener open, answers every new non-probe request with 503 and `Connection: close` so the client retries on another replica, and lets requests already in flight finish, streams included, until the last byte is written. It exits as soon as nothing is in flight, or when `[server] shutdown_grace_secs` elapses, whichever comes first. The grace defaults to the longest configured tier timeout so the router never cuts short a request it would otherwise still serve; an idle replica exits in milliseconds. The shutdown log reports how many requests it waited for and how many it refused. Set the pod's `terminationGracePeriodSeconds` at least as high as the grace, otherwise the kubelet kills the process first; the Helm chart sets both from the same value.
+**Graceful drain.** On SIGTERM or SIGINT the router flips `/health/ready` to 503 with `{"part":"draining"}`, keeps the listener open, answers every new non-probe request with 503 and `Connection: close` so the client retries on another replica, and lets requests already in flight finish, streams included, until the last byte is written. It exits as soon as nothing is in flight, or when `[server] shutdown_grace_secs` elapses, whichever comes first. The grace defaults to the longest configured tier timeout so the router never cuts short a request it would otherwise still serve; an idle replica exits in milliseconds. The shutdown log reports how many requests it waited for and how many it refused. Set the pod's `terminationGracePeriodSeconds` at least as high as the grace, otherwise the kubelet kills the process first; the Helm chart sets both from the same value. With `[server] drain_delay_secs` set (the Helm chart sets 10), readiness goes to 503 at the signal but new requests are still served for that many seconds, while the Service and ingress stop routing to the pod; only then does the refusal start. After the drain the process also waits (up to 30 s) for the cost-ledger, prompt and cache writes spawned after each response, so a rollout or scale-down does not lose rows of spend.
 
 ### Credential health and `credential_expired`
 
@@ -2346,6 +2346,30 @@ and on `/admin/reports`, where picking an attribution value swaps the panels
 for an attributed-usage view (spend, savings, cache-hit rate, per-model and
 per-day breakdowns).
 
+To receive each call as it happens instead, subscribe a webhook to the
+`usage` event (see [Webhooks and usage events](#webhooks-and-usage-events)).
+
+**Repeated requests.** Every ledger row also carries a *request fingerprint*:
+the hash of the normalised request body that the response cache keys on,
+computed for every call whether or not the cache applied to it (a hash only,
+so nothing is kept where prompt storage is off). Rows that share a fingerprint
+are one request made more than once. `modelrouter report duplicates` and
+`GET /admin/api/usage/duplicates` group a window's rows by fingerprint and list
+each one seen more than once with its count, how many repeats the cache
+answered, spend and savings, first and last time, and the correlation ids that
+made it; filter by a correlation-id prefix, a tag, a project or a user. Rows
+older than the column have no fingerprint and are left out.
+
+```bash
+modelrouter report duplicates --window weekly
+modelrouter report duplicates --correlation-id-prefix eng-4711 --window alltime --format json
+modelrouter report duplicates --tag engagement=eng-4711 --limit 20
+```
+
+```text
+GET /admin/api/usage/duplicates?window=weekly&correlation_id_prefix=eng-4711
+```
+
 To compare two arms of an experiment — two tag values, two correlation ids,
 two models, two providers or two variants of a controlled experiment — use
 `GET /admin/api/compare`, `modelrouter report compare`, or the
@@ -2559,6 +2583,166 @@ window (`--retain-content`), purged after close. Part 1 of
 [docs/experiments.md](docs/experiments.md) is the end-to-end guide.
 
 Admin REST endpoints at `/admin/api/*` require a JWT from `POST /admin/api/login`. The browser-based dashboard is at `/admin`.
+
+### Webhooks and usage events
+
+A webhook is a URL the router POSTs JSON to. Register one with the CLI, the
+`/admin/webhooks` page or `POST /admin/api/webhooks`. `completion` deliveries
+use the webhooks loaded when the server starts, so restart after changing one
+for that event. A `usage` delivery is written when the ledger row is, and the
+sender reads the webhook's URL, secret and enabled flag at send time, so a
+change applies on the next attempt without a restart.
+
+```bash
+export USAGE_WEBHOOK_SECRET="$(openssl rand -hex 32)"
+modelrouter webhook add --name coordinator \
+  --url http://127.0.0.1:9000/hooks/modelrouter \
+  --events usage --signing-secret-env USAGE_WEBHOOK_SECRET
+```
+
+`--events` takes a comma-separated list. A webhook receives the events it
+lists; an empty list or `*` receives every event.
+
+| Event | Fired for | Payload |
+|---|---|---|
+| `completion` | Non-streaming `/v1/chat/completions` and `/v1/messages` calls that wrote a prompt row | `event`, `trace_id`, `user_id`, `model`, `provider`, `prompt_tokens`, `completion_tokens`, `cost_usd`, `latency_ms` |
+| `usage` | Every cost-ledger row a request writes: chat completions and `/v1/messages` (streamed or not), response-cache hits, `/v1/responses`, embeddings, images, audio, search, `/v1/rerank`, `/v1/decisions` and `/v1/systemone` | below |
+
+Health-probe calls and rows written by CLI commands emit no event.
+
+#### The `usage` event (schema version 1)
+
+```json
+{
+  "schema_version": 1,
+  "event": "usage",
+  "delivery_id": "3f0c2a8e-9b1d-4c55-8a7e-2d6f1e0b9c41",
+  "ledger_id": 48213,
+  "occurred_at": "2026-11-14T15:02:11.482913+00:00",
+  "user_id": 7,
+  "project": "website",
+  "correlation_id": "eng-4711-run-3",
+  "tags": { "engagement": "eng-4711", "phase": "research" },
+  "model": "claude-sonnet-4-5",
+  "provider": "anthropic",
+  "tokens": { "input": 1200, "output": 340, "cache_read": 50000, "cache_write": 0, "estimated": false },
+  "cost_usd": 0.0234,
+  "cache_hit": false,
+  "saved_usd": 0.0,
+  "uncached_cost_usd": 0.0234
+}
+```
+
+- One event per cost-ledger row, built from the stored row: `ledger_id` is the
+  row's id and `occurred_at` its `created_at`. `ledger_id` is the key to
+  deduplicate on; `delivery_id` names one delivery and stays the same across
+  its retries.
+- `project` is the project the call was billed to (`X-Project` or the body's
+  attribution, else the API key's project). `correlation_id` and `project` are
+  `null`, and `tags` is `{}`, when the call carried none.
+- `tokens.input` and `tokens.output` are the counts the ledger records, as the
+  provider reported them; `cache_read` and `cache_write` are the provider's
+  prompt-cache tokens (0 where the endpoint has none). `estimated` is true
+  when the provider reported no usage and the router counted characters, or
+  when a streamed `/v1/messages` call ended before `message_stop`, so its
+  output count is the last one the stream reported.
+- `cache_hit` is true when the router's response cache answered: `cost_usd`
+  is then 0 and `saved_usd` is what the call would have cost.
+  `uncached_cost_usd` is `cost_usd + saved_usd`, the cost without the response
+  cache, as in the router's reports. The provider's prompt cache is described
+  by the token counts and is not folded into it.
+- No prompt or response content is ever included.
+- Adding a field keeps `schema_version`; removing, renaming or changing the
+  meaning of one increments it. Receivers should ignore fields they do not
+  know.
+
+#### Signing
+
+A webhook with a signing secret signs every delivery and adds four headers:
+
+```text
+X-Modelrouter-Event: usage
+X-Modelrouter-Delivery: 3f0c2a8e-9b1d-4c55-8a7e-2d6f1e0b9c41
+X-Modelrouter-Timestamp: 1794668531
+X-Modelrouter-Signature: sha256=<hex HMAC-SHA256 of "<timestamp>.<raw body>">
+```
+
+To verify, recompute the HMAC with the shared secret over the timestamp
+header, a `.`, and the request body exactly as received (before any JSON
+parsing), compare it to the signature in constant time, and reject a
+timestamp more than a few minutes from your clock. Each retry is signed
+again with a fresh timestamp. For example:
+
+```bash
+printf '%s.%s' "$TIMESTAMP" "$RAW_BODY" | openssl dgst -sha256 -hmac "$USAGE_WEBHOOK_SECRET"
+```
+
+The secret is stored in the router's database and never returned by the API,
+the dashboard or `webhook list`; listings report only `signed: true|false`.
+`--signing-secret-env` reads it from the named environment variable so it
+stays out of shell history. A webhook without a signing secret is sent
+unsigned, without these headers. The optional static header
+(`--secret-header-name`/`--secret-header-value`) is sent either way.
+
+#### Delivery
+
+Every POST has a 10-second timeout and does not follow redirects. A `usage`
+delivery is inserted into `webhook_deliveries` immediately after the ledger
+row. Every replica claims due rows under a short lease — PostgreSQL with
+`FOR UPDATE SKIP LOCKED`, SQLite with a single-writer `UPDATE ... RETURNING` —
+so a replica that dies mid-send releases the row when the lease expires and
+another replica retries it. A connection error, a timeout, `429` or a `5xx`
+is retried after 1 s, 5 s, 30 s, 2 min and 10 min, then left in the table with
+`next_attempt_at` empty and `last_error` set. Any other `4xx` ends the same
+way, at once. Delivered rows are deleted after 7 days. A row that was given
+up is kept. Treat `usage` as at least once and deduplicate on `ledger_id`.
+
+A `completion` delivery is attempted once, in memory. A restart drops it, and
+when a webhook already has 1000 completion deliveries in flight a new one is
+dropped with a warning. A receiver that must not miss a call should also read
+the events back (below).
+
+#### Reading events back
+
+`GET /admin/api/usage/events` returns the `usage` events for stored ledger
+rows, so a receiver that was down, or missed a delivery, can fill the gaps.
+It takes the admin session, like the other `/admin/api` routes: a
+`Bearer` token from `POST /admin/api/login` or the dashboard cookie.
+
+```bash
+TOKEN=$(curl -s localhost:8080/admin/api/login \
+  -H 'content-type: application/json' \
+  -d '{"name":"admin","password":"…"}' | jq -r .token)
+curl -s -H "Authorization: Bearer $TOKEN" \
+  'localhost:8080/admin/api/usage/events?since=2026-11-14T00:00:00Z&after_id=0&limit=500'
+```
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `since` | none | RFC 3339 timestamp; only rows with `created_at` at or after it |
+| `after_id` | `0` | Only rows with a ledger id greater than this |
+| `limit` | `1000` | Page size, 1 to 1000 |
+
+An invalid value is a `400` naming the parameter.
+
+```json
+{ "events": [ { "schema_version": 1, "event": "usage", "ledger_id": 48213, "…": "…" } ],
+  "next_after_id": 48213 }
+```
+
+- Each item is exactly the `usage` payload the webhook sends for that row,
+  without `delivery_id` (a read is not a delivery). The rows are the ones that
+  emit an event: health-probe rows are left out.
+- Events are in ledger-id order. `next_after_id` is the last event's
+  `ledger_id` when the page is full, so more may follow: pass it as `after_id`
+  for the next page, with the same `since`. It is `null` when the page is not
+  full, meaning you have caught up.
+- To backfill, page from `after_id=0` with `since` set a little before the
+  oldest event you might have missed (for example the last 24 hours), and
+  deduplicate against deliveries on `ledger_id`. Overlap is harmless.
+- On PostgreSQL, ids are allocated before their transactions commit, so a row
+  can become visible after a higher id already has. Re-reading a window with
+  `since` rather than resuming only from the last id seen picks such rows up.
 
 ### OTel observability stack
 

@@ -67,6 +67,9 @@ fn entry(user_id: i64, model: &str, cost_usd: f64) -> NewCostLedgerEntry {
         experiment_id: None,
         experiment_variant: None,
         tokens_estimated: false,
+        cache_read_tokens: 0,
+        cache_write_tokens: 0,
+        request_fingerprint: None,
     }
 }
 
@@ -115,6 +118,9 @@ async fn create_round_trips_every_column() {
                 experiment_id: Some(4),
                 experiment_variant: Some("control".into()),
                 tokens_estimated: true,
+                cache_read_tokens: 5000,
+                cache_write_tokens: 700,
+                request_fingerprint: Some("completion:ab12:fp-1".into()),
                 ..entry(u, "m1", 0.25)
             },
         )
@@ -135,6 +141,8 @@ async fn create_round_trips_every_column() {
         assert_eq!(row.experiment_id, Some(4));
         assert_eq!(row.experiment_variant.as_deref(), Some("control"));
         assert!(row.tokens_estimated);
+        assert_eq!((row.cache_read_tokens, row.cache_write_tokens), (5000, 700));
+        assert_eq!(row.request_fingerprint.as_deref(), Some("completion:ab12:fp-1"));
 
         let bare = put(&db, entry(u, "m2", 0.0)).await;
         assert!(bare.id > row.id);
@@ -144,6 +152,8 @@ async fn create_round_trips_every_column() {
         assert_eq!(bare.experiment_id, None);
         assert_eq!(bare.experiment_variant, None);
         assert!(!bare.tokens_estimated);
+        assert_eq!((bare.cache_read_tokens, bare.cache_write_tokens), (0, 0));
+        assert_eq!(bare.request_fingerprint, None);
     })
     .await;
 }
@@ -158,6 +168,9 @@ async fn create_cache_hit_records_saving_not_spend() {
                 experiment_id: Some(4),
                 experiment_variant: Some("control".into()),
                 tokens_estimated: true,
+                cache_read_tokens: 40,
+                cache_write_tokens: 3,
+                request_fingerprint: None,
                 ..entry(u, "m1", 0.5)
             },
         )
@@ -168,6 +181,7 @@ async fn create_cache_hit_records_saving_not_spend() {
         assert_eq!(hit.prompt_id, 0);
         assert_eq!(hit.experiment_id, Some(4));
         assert!(hit.tokens_estimated);
+        assert_eq!((hit.cache_read_tokens, hit.cache_write_tokens), (40, 3));
         assert!(close(db.sum_global_since(EPOCH).await.unwrap(), 0.0));
     })
     .await;
@@ -590,6 +604,50 @@ async fn summarize_by_model_highest_spend_first() {
     .await;
 }
 
+/// Grouped by call kind, then model. PostgreSQL returns `SUM(BIGINT)` as
+/// `NUMERIC`, so the token sums must be cast for the row to decode (#154).
+#[tokio::test]
+async fn summarize_by_kind_groups_by_kind_then_model() {
+    use modelrouter::db::models::CallKind;
+    each_backend(|db| async move {
+        let alice = user(&db, "alice").await;
+        let bob = user(&db, "bob").await;
+        put(&db, NewCostLedgerEntry { project: Some("proj".into()), ..entry(alice, "m1", 1.0) }).await;
+        put(&db, entry(bob, "m2", 4.0)).await;
+        let late = put(&db, NewCostLedgerEntry { call_kind: CallKind::Decision, ..entry(alice, "m1", 2.0) }).await;
+        put_hit(&db, NewCostLedgerEntry { call_kind: CallKind::Decision, ..entry(alice, "m1", 8.0) }).await;
+
+        let rows = db.summarize_by_kind(None, None, None, EPOCH).await.unwrap();
+        let keys: Vec<(&str, &str, i64, i64, i64)> = rows
+            .iter()
+            .map(|r| (r.call_kind.as_str(), r.model.as_str(), r.tokens_in, r.tokens_out, r.request_count))
+            .collect();
+        // Kind ascending, then highest spend first within a kind.
+        assert_eq!(
+            keys,
+            [("chat", "m2", 10, 5, 1), ("chat", "m1", 10, 5, 1), ("decision", "m1", 20, 10, 2)]
+        );
+        assert!(close(rows[0].total_cost_usd, 4.0));
+        assert!(close(rows[2].total_cost_usd, 2.0));
+        assert!(close(rows[2].uncached_cost_usd, 10.0));
+
+        let proj = db.summarize_by_kind(None, Some("proj"), None, EPOCH).await.unwrap();
+        assert_eq!(proj.len(), 1);
+        assert_eq!((proj[0].call_kind.as_str(), proj[0].model.as_str()), ("chat", "m1"));
+        let m2 = db.summarize_by_kind(None, None, Some("m2"), EPOCH).await.unwrap();
+        assert_eq!(m2.len(), 1);
+        let alice_only = db.summarize_by_kind(Some(&[alice]), None, None, EPOCH).await.unwrap();
+        assert_eq!(alice_only.len(), 2);
+        let since = db.summarize_by_kind(None, None, None, &late.created_at).await.unwrap();
+        assert_eq!(since.len(), 1);
+        assert_eq!(since[0].call_kind, "decision");
+
+        assert!(db.summarize_by_kind(Some(&[]), None, None, EPOCH).await.unwrap().is_empty());
+        assert!(db.summarize_by_kind(None, None, None, FUTURE).await.unwrap().is_empty());
+    })
+    .await;
+}
+
 // ── Retention ────────────────────────────────────────────────────────────────
 
 #[tokio::test]
@@ -616,6 +674,50 @@ async fn list_before_and_delete_by_ids() {
             db.list_cost_entries_before(FUTURE).await.unwrap().iter().map(|r| r.id).collect();
         assert_eq!(left, [b.id]);
         assert!(close(db.sum_global_since(EPOCH).await.unwrap(), 0.0));
+    })
+    .await;
+}
+
+// ── Usage events read ────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn list_usage_after_pages_by_id_without_health_rows() {
+    each_backend(|db| async move {
+        let u = user(&db, "alice").await;
+        let a = put(&db, entry(u, "m1", 1.0)).await;
+        put(
+            &db,
+            NewCostLedgerEntry {
+                call_kind: modelrouter::db::models::CallKind::Health,
+                ..entry(u, "probe", 0.1)
+            },
+        )
+        .await;
+        let b = put_hit(&db, entry(u, "m2", 2.0)).await;
+        let c = put(&db, entry(u, "m3", 4.0)).await;
+
+        let ids = |rows: Vec<CostLedgerEntry>| rows.iter().map(|r| r.id).collect::<Vec<_>>();
+        assert_eq!(
+            ids(db.list_usage_after(None, 0, 10).await.unwrap()),
+            [a.id, b.id, c.id],
+            "id order, health rows left out"
+        );
+        assert_eq!(ids(db.list_usage_after(None, 0, 2).await.unwrap()), [a.id, b.id]);
+        assert_eq!(ids(db.list_usage_after(None, b.id, 2).await.unwrap()), [c.id]);
+        assert!(db.list_usage_after(None, c.id, 2).await.unwrap().is_empty());
+
+        assert_eq!(
+            ids(db.list_usage_after(Some(&b.created_at), 0, 10).await.unwrap()),
+            [b.id, c.id],
+            "since is inclusive"
+        );
+        assert_eq!(ids(db.list_usage_after(Some(&b.created_at), b.id, 10).await.unwrap()), [c.id]);
+        assert!(db.list_usage_after(Some(FUTURE), 0, 10).await.unwrap().is_empty());
+
+        let hit = &db.list_usage_after(None, a.id, 1).await.unwrap()[0];
+        assert!(hit.cache_hit);
+        assert!(close(hit.saved_usd, 2.0));
+        assert_eq!(hit.model, "m2");
     })
     .await;
 }
@@ -915,6 +1017,7 @@ async fn seed_experiment(db: &Db) -> (i64, i64, Vec<CostLedgerEntry>) {
                     experiment_id: exp.map(|(id, _)| id),
                     experiment_variant: exp.map(|(_, v)| v.to_string()),
                     tokens_estimated: estimated,
+                    request_fingerprint: None,
                     ..entry(uid, model, cost)
                 },
             )
@@ -1044,6 +1147,122 @@ async fn experiment_unbound_requests_share_a_bound_runs_key() {
             unbound.iter().map(|u| (u.user_id, u.correlation_id.as_str(), u.requests)).collect();
         assert_eq!(rows, [(alice, "b", 1)], "run `none` has no bound row and is not counted");
         assert!(db.experiment_unbound_requests(8).await.unwrap().is_empty());
+    })
+    .await;
+}
+
+// ── Repeated requests ────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn duplicate_requests_groups_repeats_filters_and_skips_unfingerprinted_rows() {
+    use modelrouter::db::repositories::costs::DuplicateFilter;
+
+    each_backend(|db| async move {
+        let alice = user(&db, "alice").await;
+        let bob = user(&db, "bob").await;
+        let fp = |uid: i64, fp: &str, run: Option<&str>, tags: &str, project: Option<&str>, cost: f64| {
+            NewCostLedgerEntry {
+                request_fingerprint: Some(fp.into()),
+                attribution_correlation_id: run.map(str::to_string),
+                attribution_tags: tags.into(),
+                project: project.map(str::to_string),
+                ..entry(uid, "m", cost)
+            }
+        };
+        // fp-a: three alice rows across two runs (one a cache hit) and a bob row.
+        let first = put(&db, fp(alice, "fp-a", Some("run-1"), r#"{"team":"blue"}"#, Some("p1"), 1.0)).await;
+        put(&db, fp(alice, "fp-a", Some("run-1"), r#"{"team":"blue"}"#, Some("p1"), 2.0)).await;
+        put_hit(&db, fp(alice, "fp-a", Some("run-2"), r#"{"team":"blue"}"#, Some("p1"), 4.0)).await;
+        let last = put(&db, fp(bob, "fp-a", None, "{}", Some("p2"), 8.0)).await;
+        // fp-b: twice, bob, unstamped.
+        put(&db, fp(bob, "fp-b", None, "{}", None, 0.5)).await;
+        put(&db, fp(bob, "fp-b", None, "{}", None, 0.5)).await;
+        // fp-c: once; never a duplicate.
+        put(&db, fp(alice, "fp-c", Some("run-1"), "{}", None, 16.0)).await;
+        // Legacy rows with no fingerprint: three of them, never grouped.
+        for _ in 0..3 {
+            put(&db, entry(alice, "m", 32.0)).await;
+        }
+
+        let all = CostRepository::duplicate_requests(&*db, &DuplicateFilter::default(), EPOCH, FUTURE, 50)
+            .await
+            .unwrap();
+        assert_eq!(
+            all.iter().map(|g| (g.request_fingerprint.as_str(), g.requests)).collect::<Vec<_>>(),
+            vec![("fp-a", 4), ("fp-b", 2)],
+            "most repeated first; singletons and unfingerprinted rows absent"
+        );
+        let a = &all[0];
+        assert_eq!((a.model.as_str(), a.call_kind.as_str()), ("m", "chat"));
+        assert_eq!(a.cache_hits, 1);
+        assert!(close(a.cost_usd, 11.0), "the hit's would-be cost is a saving, not spend: {}", a.cost_usd);
+        assert!(close(a.saved_usd, 4.0));
+        assert_eq!((a.first_at.as_str(), a.last_at.as_str()), (first.created_at.as_str(), last.created_at.as_str()));
+        assert_eq!(a.correlation_ids, vec!["run-1".to_string(), "run-2".to_string()]);
+        assert!(all[1].correlation_ids.is_empty(), "unstamped rows add no correlation id");
+
+        // The limit caps the groups.
+        let one = CostRepository::duplicate_requests(&*db, &DuplicateFilter::default(), EPOCH, FUTURE, 1)
+            .await
+            .unwrap();
+        assert_eq!(one.len(), 1);
+
+        // Filters: each narrows the rows BEFORE grouping, so a fingerprint
+        // repeated only across the filter's boundary is not a duplicate.
+        let by = |filter: DuplicateFilter| {
+            let db = db.clone();
+            async move {
+                CostRepository::duplicate_requests(&*db, &filter, EPOCH, FUTURE, 50)
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .map(|g| (g.request_fingerprint, g.requests))
+                    .collect::<Vec<_>>()
+            }
+        };
+        assert_eq!(
+            by(DuplicateFilter { correlation_id_prefix: Some("run-".into()), ..Default::default() }).await,
+            vec![("fp-a".to_string(), 3)]
+        );
+        assert_eq!(
+            by(DuplicateFilter { correlation_id_prefix: Some("run-2".into()), ..Default::default() }).await,
+            Vec::<(String, i64)>::new(),
+            "one row under the prefix is not a repeat"
+        );
+        assert_eq!(
+            by(DuplicateFilter { correlation_id_prefix: Some("run_".into()), ..Default::default() }).await,
+            Vec::<(String, i64)>::new(),
+            "a LIKE metacharacter in the prefix is literal"
+        );
+        assert_eq!(
+            by(DuplicateFilter { tag: Some(("team".into(), "blue".into())), ..Default::default() }).await,
+            vec![("fp-a".to_string(), 3)]
+        );
+        assert_eq!(
+            by(DuplicateFilter { project: Some("p1".into()), ..Default::default() }).await,
+            vec![("fp-a".to_string(), 3)]
+        );
+        assert_eq!(
+            by(DuplicateFilter { user_id: Some(bob), ..Default::default() }).await,
+            vec![("fp-b".to_string(), 2)]
+        );
+        assert_eq!(
+            by(DuplicateFilter {
+                user_id: Some(alice),
+                project: Some("p1".into()),
+                tag: Some(("team".into(), "blue".into())),
+                correlation_id_prefix: Some("run".into()),
+            })
+            .await,
+            vec![("fp-a".to_string(), 3)],
+            "filters compose with AND"
+        );
+
+        // The window is half-open on created_at.
+        let after_last = CostRepository::duplicate_requests(&*db, &DuplicateFilter::default(), &last.created_at, FUTURE, 50)
+            .await
+            .unwrap();
+        assert!(after_last.iter().all(|g| g.request_fingerprint != "fp-a"));
     })
     .await;
 }

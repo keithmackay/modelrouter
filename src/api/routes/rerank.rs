@@ -190,7 +190,8 @@ async fn rerank_inner(
     headers: axum::http::HeaderMap,
     Json(body): Json<Value>,
 ) -> Result<Response, ApiError> {
-    use crate::db::repositories::{costs::CostRepository, prompts::PromptRepository};
+    use crate::api::ledger::record_usage;
+    use crate::db::repositories::prompts::PromptRepository;
 
     // Request receipt: `x_router.timing.total_ms` is measured from here.
     let received = Instant::now();
@@ -329,10 +330,15 @@ async fn rerank_inner(
     let user_project = attribution.project_or(user.api_key_project.clone());
     let input_tokens = i64::from(result.input_tokens);
     let request_content = rerank_request_content(&body);
+    let request_fingerprint = crate::router::cache::request_fingerprint(
+        crate::db::models::CallKind::Rerank.as_str(),
+        &canonical_model,
+        &body,
+    );
     let results_content = rerank_results_content(&result.body);
     let experiment_id_row = experiment_id;
     let experiment_variant_row = experiment_variant.clone();
-    tokio::spawn(async move {
+    crate::api::background::spawn(async move {
         let prompt = NewPrompt {
             user_id,
             session_id: None,
@@ -392,8 +398,11 @@ async fn rerank_inner(
             experiment_variant: experiment_variant_row,
             call_kind: crate::db::models::CallKind::Rerank,
             tokens_estimated: false,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            request_fingerprint: Some(request_fingerprint),
         };
-        if let Err(e) = CostRepository::create(&*state_clone.db, ledger).await {
+        if let Err(e) = record_usage(&*state_clone.db, &state_clone.callbacks, ledger).await {
             tracing::error!("Failed to record rerank cost: {}", e);
         }
     });

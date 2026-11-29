@@ -1,4 +1,4 @@
-use axum::{extract::State, response::{IntoResponse, Response}, Json};
+use axum::{extract::{Extension, State}, response::{IntoResponse, Response}, Json};
 use serde_json::Value;
 use tracing::Instrument;
 
@@ -8,6 +8,7 @@ use crate::{
     api::routes::completions::{record_cache_hit, CacheHitCtx, CACHE_HEADER},
     api::{app::AppState, auth::AuthenticatedUser, error::ApiError},
     db::models::{NewCostLedgerEntry, NewPrompt},
+    providers::messages_usage::MessagesStreamUsage,
     router::cache::stream::{message_as_completion, messages_replay_sse},
     router::policy::PolicyDecision,
 };
@@ -26,11 +27,14 @@ async fn log_messages_cost(
     completion_tokens: u32,
     cache_read_tokens: u32,
     cache_write_tokens: u32,
+    tokens_estimated: bool,
     cost: f64,
     latency_ms: i64,
     attribution: crate::api::attribution::Attribution,
+    request_fingerprint: Option<String>,
 ) {
-    use crate::db::repositories::{costs::CostRepository, prompts::PromptRepository};
+    use crate::api::ledger::record_usage;
+    use crate::db::repositories::prompts::PromptRepository;
 
     let prompt = NewPrompt {
         user_id,
@@ -83,9 +87,12 @@ async fn log_messages_cost(
         experiment_id: None,
         experiment_variant: None,
         call_kind: crate::db::models::CallKind::Chat,
-        tokens_estimated: false,
+        tokens_estimated,
+        request_fingerprint,
+        cache_read_tokens: cache_read_tokens as i64,
+        cache_write_tokens: cache_write_tokens as i64,
     };
-    if let Err(e) = CostRepository::create(&*state.db, ledger).await {
+    if let Err(e) = record_usage(&*state.db, &state.callbacks, ledger).await {
         tracing::error!("Failed to record cost: {}", e);
     }
 
@@ -119,6 +126,7 @@ fn build_upstream_body(body: &Value, canonical_model: &str) -> Value {
 
 pub async fn anthropic_messages(
     State(state): State<AppState>,
+    Extension(readiness): Extension<crate::api::readiness::Readiness>,
     user: AuthenticatedUser,
     headers: axum::http::HeaderMap,
     Json(body): Json<Value>,
@@ -129,13 +137,14 @@ pub async fn anthropic_messages(
         model = tracing::field::Empty,
         streaming = tracing::field::Empty,
     );
-    anthropic_messages_inner(State(state), user, headers, Json(body))
+    anthropic_messages_inner(State(state), readiness, user, headers, Json(body))
         .instrument(span)
         .await
 }
 
 async fn anthropic_messages_inner(
     State(state): State<AppState>,
+    readiness: crate::api::readiness::Readiness,
     user: AuthenticatedUser,
     headers: axum::http::HeaderMap,
     Json(body): Json<Value>,
@@ -250,9 +259,8 @@ async fn anthropic_messages_inner(
     } else {
         crate::router::cache::CachePlan::Skip
     };
-    let cache_key = cache_plan
-        .store()
-        .then(|| crate::router::cache::messages_cache_key(&canonical_model, &body));
+    let request_fingerprint = crate::router::cache::messages_cache_key(&canonical_model, &body);
+    let cache_key = cache_plan.store().then(|| request_fingerprint.clone());
     if let (true, Some(key)) = (cache_plan.lookup(), cache_key.as_ref()) {
         if let Some(message) = state
             .response_cache
@@ -269,7 +277,8 @@ async fn anthropic_messages_inner(
                 &model,
                 &canonical_model,
                 &body,
-            ));
+            )
+            .await);
         }
     }
 
@@ -370,9 +379,25 @@ async fn anthropic_messages_inner(
         let cache_state = state.clone();
         let cache_model = canonical_model.clone();
         let stream_directives = cache_directives.clone();
-        let byte_stream = upstream_resp.bytes_stream().map(move |chunk| {
-            match &chunk {
+        let cost = StreamedCost::capture(
+            &state,
+            readiness.clone(),
+            &user,
+            &attribution,
+            &model,
+            &canonical_model,
+            &body,
+            start,
+            request_fingerprint.clone(),
+        );
+        let mut usage = StreamUsageRecorder::new(cost.clone().drop_callback());
+        // `message_stop` is not forwarded until the ledger insert finishes.
+        // The insert is spawned first, so a disconnect during the wait does
+        // not cancel it, and the task holds an in-flight guard of its own.
+        let byte_stream = upstream_resp.bytes_stream().then(move |chunk| {
+            let task = match &chunk {
                 Ok(bytes) => {
+                    let just_stopped = usage.feed(bytes);
                     if let Some((_, cap)) = capture.as_mut() {
                         cap.feed(bytes);
                         if cap.is_done() {
@@ -387,35 +412,33 @@ async fn anthropic_messages_inner(
                             }
                         }
                     }
+                    if just_stopped {
+                        usage.take_usage().and_then(|snapshot| cost.spawn(snapshot))
+                    } else {
+                        None
+                    }
                 }
-                // A broken stream is never stored.
-                Err(_) => capture = None,
+                // A broken stream is never stored. Drop still records whatever
+                // usage arrived.
+                Err(_) => {
+                    capture = None;
+                    None
+                }
+            };
+            async move {
+                let chunk = chunk.map_err(|e| std::io::Error::other(e.to_string()));
+                if let Some(task) = task {
+                    crate::api::routes::completions::release_after_ledger(
+                        async move {
+                            let _ = task.await;
+                        },
+                        chunk,
+                    )
+                    .await
+                } else {
+                    chunk
+                }
             }
-            chunk.map_err(|e| std::io::Error::other(e.to_string()))
-        });
-
-        // Fix 3: Fire-and-forget approximate cost for streaming
-        let state_c = state.clone();
-        let user_id = user.id;
-        let api_key_id_s = user.api_key_id;
-        let user_project_s = attribution.project_or(user.api_key_project.clone());
-        let user_name_s = user.name.clone();
-        let model_s = model.clone();
-        let canonical_s = canonical_model.clone();
-        let provider_s = "anthropic".to_string();
-        let messages_json_s = serde_json::to_string(
-            &body["messages"].as_array().cloned().unwrap_or_default()
-        ).unwrap_or_default();
-        let start_s = start;
-        let attribution_s = attribution.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await; // let stream initiate
-            let prompt_tokens = (messages_json_s.chars().count() / 4) as u32;
-            let cost = state_c.cost_calc.calculate(&canonical_s, prompt_tokens, 0);
-            let latency_ms = start_s.elapsed().as_millis() as i64;
-            log_messages_cost(&state_c, user_id, api_key_id_s, user_project_s, &user_name_s, &model_s, &canonical_s, &provider_s,
-                               &messages_json_s, prompt_tokens, 0, 0, 0, cost, latency_ms,
-                               attribution_s).await;
         });
 
         let mut response = Response::builder()
@@ -526,7 +549,7 @@ async fn anthropic_messages_inner(
     let canonical_c = canonical_model.clone();
     let user_name_c = user.name.clone();
     let api_key_id_c = user.api_key_id;
-    let project = user.api_key_project.clone();
+    let project = attribution.project_or(user.api_key_project.clone());
     let messages_json = serde_json::to_string(
         &body["messages"].as_array().cloned().unwrap_or_default(),
     )
@@ -537,8 +560,11 @@ async fn anthropic_messages_inner(
     let attr_tags = attribution.tags_json();
     let provider_c = provider_label.clone();
 
-    tokio::spawn(async move {
-        use crate::db::repositories::{costs::CostRepository, prompts::PromptRepository};
+    // The ledger insert finishes before the response is built, so a crash
+    // after the client has the body cannot lose the row.
+    {
+        use crate::api::ledger::record_usage;
+        use crate::db::repositories::prompts::PromptRepository;
 
         let prompt = NewPrompt {
             user_id,
@@ -593,8 +619,11 @@ async fn anthropic_messages_inner(
                     experiment_variant: None,
                     call_kind: crate::db::models::CallKind::Chat,
                     tokens_estimated: false,
+                    cache_read_tokens: cache_read_tokens as i64,
+                    cache_write_tokens: cache_write_tokens as i64,
+                    request_fingerprint: Some(request_fingerprint),
                 };
-                if let Err(e) = CostRepository::create(&*state_clone.db, ledger).await {
+                if let Err(e) = record_usage(&*state_clone.db, &state_clone.callbacks, ledger).await {
                     tracing::error!("Failed to record cost: {}", e);
                 }
                 let mut event = crate::callbacks::CallbackEvent {
@@ -627,7 +656,7 @@ async fn anthropic_messages_inner(
                 crate::hooks::lifecycle::fire(hook, payload);
             }
         }
-    });
+    }
 
     let mut response = if stream {
         // Only the CLI path reaches here streamed: replay its answer as the
@@ -652,6 +681,162 @@ async fn anthropic_messages_inner(
     Ok(response)
 }
 
+/// Reads a passed-through stream's usage and hands it to `on_end` when the
+/// stream is dropped: after its last chunk, or when the client goes away
+/// mid-stream. Either way the provider has billed the call, so it is recorded.
+struct StreamUsageRecorder {
+    usage: MessagesStreamUsage,
+    on_end: Option<Box<dyn FnOnce(MessagesStreamUsage) + Send>>,
+}
+
+impl StreamUsageRecorder {
+    fn new(on_end: Box<dyn FnOnce(MessagesStreamUsage) + Send>) -> Self {
+        Self {
+            usage: MessagesStreamUsage::new(),
+            on_end: Some(on_end),
+        }
+    }
+
+    /// Feed one chunk. `true` the first time that chunk completes `message_stop`.
+    fn feed(&mut self, chunk: &[u8]) -> bool {
+        let already = self.usage.stopped();
+        self.usage.feed(chunk);
+        !already && self.usage.stopped()
+    }
+
+    /// Take the usage and disarm [`Drop`], so the terminal chunk's awaited
+    /// insert is the only row. The callback is dropped on purpose: calling
+    /// it would write a second row.
+    fn take_usage(&mut self) -> Option<MessagesStreamUsage> {
+        let Some(callback) = self.on_end.take() else {
+            return None;
+        };
+        #[allow(unused_must_use)]
+        {
+            drop(callback);
+        }
+        Some(std::mem::take(&mut self.usage))
+    }
+}
+
+impl Drop for StreamUsageRecorder {
+    fn drop(&mut self) {
+        if let Some(on_end) = self.on_end.take() {
+            on_end(std::mem::take(&mut self.usage));
+        }
+    }
+}
+
+/// Owned inputs for one streamed Messages ledger write. A stream that did not
+/// reach `message_stop` is recorded from what arrived and flagged estimated;
+/// one that reported no usage at all falls back to a characters-per-token
+/// estimate of the input.
+#[derive(Clone)]
+struct StreamedCost {
+    state: AppState,
+    readiness: crate::api::readiness::Readiness,
+    user_id: i64,
+    api_key_id: Option<i64>,
+    project: Option<String>,
+    user_name: String,
+    model: String,
+    canonical_model: String,
+    attribution: crate::api::attribution::Attribution,
+    messages_json: String,
+    start: std::time::Instant,
+    request_fingerprint: String,
+}
+
+impl StreamedCost {
+    fn capture(
+        state: &AppState,
+        readiness: crate::api::readiness::Readiness,
+        user: &crate::db::models::User,
+        attribution: &crate::api::attribution::Attribution,
+        model: &str,
+        canonical_model: &str,
+        body: &Value,
+        start: std::time::Instant,
+        request_fingerprint: String,
+    ) -> Self {
+        Self {
+            state: state.clone(),
+            readiness,
+            user_id: user.id,
+            api_key_id: user.api_key_id,
+            project: attribution.project_or(user.api_key_project.clone()),
+            user_name: user.name.clone(),
+            model: model.to_string(),
+            canonical_model: canonical_model.to_string(),
+            attribution: attribution.clone(),
+            messages_json: serde_json::to_string(
+                &body["messages"].as_array().cloned().unwrap_or_default(),
+            )
+            .unwrap_or_default(),
+            start,
+            request_fingerprint,
+        }
+    }
+
+    async fn record(self, usage: MessagesStreamUsage) {
+        let latency_ms = self.start.elapsed().as_millis() as i64;
+        let prompt_tokens = if usage.saw_usage() {
+            usage.input_tokens
+        } else {
+            (self.messages_json.chars().count() / 4) as u32
+        };
+        let cost = self.state.cost_calc.calculate_with_cache(
+            &self.canonical_model,
+            prompt_tokens,
+            usage.output_tokens,
+            usage.cache_read_tokens,
+            usage.cache_write_tokens,
+        );
+        log_messages_cost(
+            &self.state,
+            self.user_id,
+            self.api_key_id,
+            self.project,
+            &self.user_name,
+            &self.model,
+            &self.canonical_model,
+            "anthropic",
+            &self.messages_json,
+            prompt_tokens,
+            usage.output_tokens,
+            usage.cache_read_tokens,
+            usage.cache_write_tokens,
+            !usage.is_complete(),
+            cost,
+            latency_ms,
+            self.attribution,
+            Some(self.request_fingerprint),
+        )
+        .await;
+    }
+
+    /// Spawn the insert and hold drain accounting until it returns. `None`
+    /// when there is no runtime to spawn onto.
+    fn spawn(&self, usage: MessagesStreamUsage) -> Option<tokio::task::JoinHandle<()>> {
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            tracing::error!("no runtime to record a streamed call's cost");
+            return None;
+        };
+        let cost = self.clone();
+        let guard = self.readiness.hold_work();
+        Some(handle.spawn(async move {
+            let _guard = guard;
+            cost.record(usage).await;
+        }))
+    }
+
+    fn drop_callback(self) -> Box<dyn FnOnce(MessagesStreamUsage) + Send> {
+        Box::new(move |usage| {
+            let _ = self.spawn(usage);
+        })
+    }
+}
+
 /// Store a stream's assembled `message`, priced from its own usage, once the
 /// capture confirms the stream ended cleanly.
 fn store_streamed_message(
@@ -668,7 +853,9 @@ fn store_streamed_message(
     let cost = state.cost_calc.calculate_result(canonical_model, &usage);
     let state = state.clone();
     let model = canonical_model.to_string();
-    tokio::spawn(async move {
+    // The stream has already finished. Track the cache write so a scale-down
+    // does not drop it when the runtime shuts down.
+    crate::api::background::spawn(async move {
         state
             .response_cache
             .put_message(&key, &model, message, cost, &directives)
@@ -680,7 +867,7 @@ fn store_streamed_message(
 /// event stream when the request asked to stream. The hit is metered like a
 /// chat-completions hit (zero spend, the avoided cost as savings).
 #[allow(clippy::too_many_arguments)]
-fn serve_cached_message(
+async fn serve_cached_message(
     state: &AppState,
     key: &str,
     mut message: Value,
@@ -715,9 +902,11 @@ fn serve_cached_message(
             avoided_cost,
             skip_log: false,
             attribution: attribution.clone(),
+            request_fingerprint: Some(key.to_string()),
         },
         &usage,
-    );
+    )
+    .await;
     // Each response gets its own id, as a live call would.
     message["id"] = Value::String(format!("msg_mr_{}", uuid::Uuid::new_v4().simple()));
     let mut response = if stream {

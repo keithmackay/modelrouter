@@ -218,6 +218,11 @@ async fn systemone_inner(
         output_tokens,
         cost,
         latency_ms,
+        crate::router::cache::request_fingerprint(
+            crate::db::models::CallKind::Judgment.as_str(),
+            &pseudo_model,
+            &body,
+        ),
     );
 
     Ok(passthrough(status, content_type, bytes))
@@ -250,8 +255,10 @@ fn record_usage(
     output_tokens: i64,
     cost: f64,
     latency_ms: i64,
+    request_fingerprint: String,
 ) {
-    use crate::db::repositories::{costs::CostRepository, prompts::PromptRepository};
+    use crate::api::ledger::record_usage;
+    use crate::db::repositories::prompts::PromptRepository;
 
     let state = state.clone();
     let pseudo_model = pseudo_model.to_string();
@@ -261,7 +268,7 @@ fn record_usage(
     let correlation_id = attribution.correlation_id.clone();
     let tags = attribution.tags_json();
 
-    tokio::spawn(async move {
+    crate::api::background::spawn(async move {
         let prompt = NewPrompt {
             user_id,
             session_id: None,
@@ -313,8 +320,11 @@ fn record_usage(
             experiment_variant: None,
             call_kind: crate::db::models::CallKind::Judgment,
             tokens_estimated: false,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            request_fingerprint: Some(request_fingerprint),
         };
-        if let Err(e) = CostRepository::create(&*state.db, ledger).await {
+        if let Err(e) = record_usage(&*state.db, &state.callbacks, ledger).await {
             tracing::error!("Failed to record System One cost: {}", e);
         }
     });

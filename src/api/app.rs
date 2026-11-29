@@ -16,7 +16,9 @@ use crate::{
         maintenance::MaintenanceRepository,
         groups::GroupRepository,
         health::HealthRepository,
-        webhook_callbacks::WebhookCallbackRepository, mcp_servers::McpServerRepository, models::ModelRepository,
+        webhook_callbacks::WebhookCallbackRepository,
+        webhook_deliveries::WebhookDeliveryRepository,
+        mcp_servers::McpServerRepository, models::ModelRepository,
         prompts::PromptRepository, rate_limits::RateLimitRepository, sessions::SessionRepository,
         users::UserRepository,
     },
@@ -48,6 +50,7 @@ pub trait DatabaseProvider:
     + GroupRepository
     + HealthRepository
     + WebhookCallbackRepository
+    + WebhookDeliveryRepository
     + Send
     + Sync
 {
@@ -77,6 +80,7 @@ impl<T> DatabaseProvider for T where
         + GroupRepository
         + HealthRepository
         + WebhookCallbackRepository
+        + WebhookDeliveryRepository
         + Send
         + Sync
 {
@@ -388,8 +392,16 @@ fn build_router_with_all_registries(
             get(crate::api::admin::attribution::get_attribution_facets),
         )
         .route(
+            "/admin/api/usage/events",
+            get(crate::api::admin::usage_events::get_usage_events),
+        )
+        .route(
             "/admin/api/compare",
             get(crate::api::admin::compare::get_compare),
+        )
+        .route(
+            "/admin/api/usage/duplicates",
+            get(crate::api::admin::duplicates::get_duplicates),
         )
         .route("/admin/api/models/available", get(crate::api::admin::models::get_available_models))
         .route("/admin/api/pricing", get(crate::api::admin::models::get_pricing))

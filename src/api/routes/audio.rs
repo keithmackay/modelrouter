@@ -35,7 +35,8 @@ async fn speech_inner(
     headers: axum::http::HeaderMap,
     Json(body): Json<Value>,
 ) -> Result<Response, ApiError> {
-    use crate::db::repositories::{costs::CostRepository, prompts::PromptRepository};
+    use crate::api::ledger::record_usage;
+    use crate::db::repositories::prompts::PromptRepository;
 
     crate::api::routes::reject_experiment_header("/v1/audio/speech", &headers)?;
     let user = user.0;
@@ -142,8 +143,14 @@ async fn speech_inner(
 
     // Cost logging
     let char_count = body["input"].as_str().map(|s| s.len()).unwrap_or(0);
+    let request_fingerprint = crate::router::cache::request_fingerprint(
+        crate::db::models::CallKind::Audio.as_str(),
+        &model,
+        &body,
+    );
     let cost = (char_count as f64 / 1000.0) * 0.015;
     let db = state.db.clone();
+    let callbacks = state.callbacks.clone();
     let prompt_db = state.prompt_db.clone();
     let storage = state.storage.clone();
     let user_id = user.id;
@@ -152,7 +159,7 @@ async fn speech_inner(
     let model_clone = model.clone();
     let provider_clone = provider_name.clone();
 
-    tokio::spawn(async move {
+    crate::api::background::spawn(async move {
         let prompt = NewPrompt {
             user_id,
             session_id: None,
@@ -206,8 +213,11 @@ async fn speech_inner(
                     experiment_variant: None,
                     call_kind: crate::db::models::CallKind::Audio,
                     tokens_estimated: false,
+                    cache_read_tokens: 0,
+                    cache_write_tokens: 0,
+                    request_fingerprint: Some(request_fingerprint),
                 };
-                if let Err(e) = CostRepository::create(&*db, ledger).await {
+                if let Err(e) = record_usage(&*db, &callbacks, ledger).await {
                     tracing::error!("Failed to record speech cost: {e}");
                 }
         }
@@ -238,7 +248,8 @@ async fn transcriptions_inner(
     headers: axum::http::HeaderMap,
     mut multipart: Multipart,
 ) -> Result<Response, ApiError> {
-    use crate::db::repositories::{costs::CostRepository, prompts::PromptRepository};
+    use crate::api::ledger::record_usage;
+    use crate::db::repositories::prompts::PromptRepository;
 
     crate::api::routes::reject_experiment_header(
         "/v1/audio/transcriptions",
@@ -303,8 +314,11 @@ async fn transcriptions_inner(
         )));
     }
 
-    // Reassemble multipart form
+    // Reassemble multipart form. Every part is hashed in order (field name,
+    // then content) so the request can be fingerprinted like a JSON body:
+    // the same audio with the same parameters is one request made twice.
     let mut form = reqwest::multipart::Form::new();
+    let mut request_hasher = <sha2::Sha256 as sha2::Digest>::new();
     while let Some(field) = multipart
         .next_field()
         .await
@@ -318,6 +332,8 @@ async fn transcriptions_inner(
             .await
             .map_err(|_| ApiError::InvalidRequest("read error".to_string()))?;
         let raw = bytes.to_vec();
+        sha2::Digest::update(&mut request_hasher, name.as_bytes());
+        sha2::Digest::update(&mut request_hasher, &raw);
         let mut part = reqwest::multipart::Part::bytes(raw.clone());
         if let Some(f) = filename {
             part = part.file_name(f);
@@ -330,6 +346,11 @@ async fn transcriptions_inner(
         }
         form = form.part(name, part);
     }
+    let request_fingerprint = crate::router::cache::request_fingerprint(
+        crate::db::models::CallKind::Audio.as_str(),
+        &model,
+        &serde_json::json!({ "multipart_sha256": hex::encode(sha2::Digest::finalize(request_hasher)) }),
+    );
 
     // Build OpenAI URL
     let base = provider_config
@@ -370,6 +391,7 @@ async fn transcriptions_inner(
     // Cost logging
     let cost = 0.006_f64;
     let db = state.db.clone();
+    let callbacks = state.callbacks.clone();
     let prompt_db = state.prompt_db.clone();
     let storage = state.storage.clone();
     let user_id = user.id;
@@ -378,7 +400,7 @@ async fn transcriptions_inner(
     let model_clone = model.clone();
     let provider_clone = provider_name.clone();
 
-    tokio::spawn(async move {
+    crate::api::background::spawn(async move {
         let prompt = NewPrompt {
             user_id,
             session_id: None,
@@ -432,8 +454,11 @@ async fn transcriptions_inner(
                     experiment_variant: None,
                     call_kind: crate::db::models::CallKind::Audio,
                     tokens_estimated: false,
+                    cache_read_tokens: 0,
+                    cache_write_tokens: 0,
+                    request_fingerprint: Some(request_fingerprint),
                 };
-                if let Err(e) = CostRepository::create(&*db, ledger).await {
+                if let Err(e) = record_usage(&*db, &callbacks, ledger).await {
                     tracing::error!("Failed to record transcription cost: {e}");
                 }
         }
