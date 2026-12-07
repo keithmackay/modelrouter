@@ -258,17 +258,62 @@ async fn messages_api_runs_through_claude_streamed_or_not() {
 }
 
 #[tokio::test]
-async fn chat_tool_requests_are_refused_in_subscription_mode() {
+async fn chat_tool_calls_round_trip_through_the_cli_session() {
     let tmp = tempfile::tempdir().unwrap();
     let (server, _db) = app(tmp.path(), true).await;
-    let resp = chat(&server, json!({
+    // Replace the fake with one that asks for a tool until it sees a result.
+    script(
+        tmp.path(),
+        "claude",
+        r#"session="c-$$"; prev=""
+for a in "$@"; do [ "$prev" = "--resume" ] && session="$a"; prev="$a"; done
+prompt="$(cat | tr '\n' ' ')"
+echo "claude|$session|$prompt" >> "$(dirname "$0")/calls.log"
+case "$prompt" in
+  *"tool_result"*) reply='the answer is 2' ;;
+  *) reply='Computing.\n{\"tool_calls\": [{\"name\": \"run\", \"arguments\": {\"code\": \"1+1\"}}]}' ;;
+esac
+printf '{"type":"result","subtype":"success","is_error":false,"result":"%s","session_id":"%s","usage":{"input_tokens":10,"output_tokens":5,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}' "$reply" "$session"
+"#,
+    );
+    let tools = json!([{"type": "function", "function": {"name": "run", "parameters": {"type": "object"}}}]);
+
+    let first = chat(&server, json!({
         "model": "anthropic/claude-sonnet-4-6",
-        "messages": [{"role": "user", "content": "q"}],
-        "tools": [{"type": "function", "function": {"name": "f", "parameters": {"type": "object"}}}],
+        "messages": [{"role": "user", "content": "add one and one"}],
+        "tools": tools,
+        "tool_choice": "auto",
     }))
     .await;
-    resp.assert_status_bad_request();
-    assert!(calls(tmp.path()).is_empty());
+    first.assert_status_ok();
+    let body: Value = first.json();
+    let choice = &body["choices"][0];
+    assert_eq!(choice["finish_reason"], "tool_calls", "{body}");
+    assert_eq!(choice["message"]["content"], "Computing.");
+    let calls_made = choice["message"]["tool_calls"].clone();
+    assert_eq!(calls_made[0]["function"]["name"], "run");
+    assert_eq!(calls_made[0]["function"]["arguments"], "{\"code\":\"1+1\"}");
+
+    let second = chat(&server, json!({
+        "model": "anthropic/claude-sonnet-4-6",
+        "messages": [
+            {"role": "user", "content": "add one and one"},
+            {"role": "assistant", "content": "Computing.", "tool_calls": calls_made},
+            {"role": "tool", "tool_call_id": calls_made[0]["id"], "content": "2"},
+        ],
+        "tools": tools,
+    }))
+    .await;
+    second.assert_status_ok();
+    let body: Value = second.json();
+    assert_eq!(body["choices"][0]["message"]["content"], "the answer is 2", "{body}");
+
+    let log = calls(tmp.path());
+    assert_eq!(log.len(), 2);
+    let session = |line: &str| line.split('|').nth(1).unwrap().to_string();
+    assert_eq!(session(&log[0]), session(&log[1]), "the tool result resumes the session");
+    let expected = format!("call=\"{}\"> 2 </tool_result>", calls_made[0]["id"].as_str().unwrap());
+    assert!(log[1].ends_with(&expected), "only the tool result is sent: {}", log[1]);
 }
 
 #[tokio::test]

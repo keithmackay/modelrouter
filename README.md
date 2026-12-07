@@ -43,7 +43,7 @@ Point your existing OpenAI SDK at modelrouter instead of `api.openai.com`. It au
 - **Response cache** — identical eligible requests (deterministic completions and search queries) are served from an in-memory or Redis store at zero provider cost; hits are metered with `cache_hit` and zero spend, and cache-hit % is a first-class metric on `/admin/cache` and the cost page
 - **Controlled experiments** — create an experiment with named variants, put `x-modelrouter-experiment: <id>[:<label>]` on each chat completion, report outcomes with `POST /v1/feedback`, and read per-variant and per-run cost, tokens, turns, latency, failures and outcomes back as JSON, from the CLI, or on `/admin/experiments`; bound requests are pinned to their variant's priced model with no downgrade, pool, cache or fallback
 - **Request cost attribution** — tag any metered call with your own correlation id and free-form tags (`attribution` in the request body, or `X-Attribution-*` headers); the router persists them on the prompt and cost-ledger rows and reports spend *and* cache savings per tag, so a consuming app can drop its own cost accounting. Attribution never affects routing or the cache key
-- **Subscription mode** — send Anthropic, OpenAI and Gemini chat traffic through `claude -p`, `codex exec` and `gemini` on their subscription logins, resuming one CLI session per conversation, and meter it like API traffic ([details](#subscription-mode-chat-through-the-vendor-clis))
+- **Subscription mode** — send Anthropic, OpenAI and Gemini chat traffic through `claude -p`, `codex exec` and `gemini` on their subscription logins, resuming one CLI session per conversation (tool-calling agent loops included, with tools emulated in text), and meter it like API traffic ([details](#subscription-mode-chat-through-the-vendor-clis))
 - **Session stickiness** — include `session_id` in any request to pin the session to the winning provider; automatically re-pins on model change; opt out per-request with `X-Session-Lb: true`
 - **Prompt logging control** — set `X-No-Log: true` on any request to skip prompt history and callback dispatch while preserving cost tracking for budget enforcement
 - **Chinese model providers** — built-in pricing for DeepSeek, Qwen (Tongyi), and Doubao; all are OpenAI-compatible and configured as standard providers
@@ -1121,8 +1121,31 @@ what the subscription usage would have cost through the API; budgets count it
 the same way. A model without a pricing entry is recorded at $0.
 
 **Limits.**
-- Text only: tool definitions, tool calls, images and documents are refused with
-  a 400 (the CLIs run with their own tools disabled or sandboxed).
+- Images and documents are refused with a 400 (the CLIs run with their own
+  tools disabled or sandboxed).
+- Caller-defined tools on `/v1/chat/completions` and `/v1/responses` are
+  emulated in text. The tool definitions and a reply contract are added to the
+  system prompt, and the model asks for one call per reply with a
+  `<tool_call name="…">` block holding one `<argument name="…">` per argument;
+  string values are written raw, so code needs no JSON escaping. (A
+  `{"tool_calls": [...]}` JSON object, `<invoke>`/`<parameter>` blocks, or a
+  JSON array inside a tag such as `<function_calls>` are accepted too.) The
+  router returns the first usable request as OpenAI `tool_calls` with
+  `finish_reason: "tool_calls"` and drops any text after it, since the model
+  cannot know a result yet.
+- Nothing in a CLI ends the model's turn at a tool call, so with tools in play
+  the Claude CLI's answer is streamed and the CLI is stopped as soon as the
+  call is complete. Such a turn reports its input and cache tokens as usual,
+  but its output tokens are estimated from the streamed text (about four
+  characters a token) and undercount thinking the CLI does not stream, and the
+  session does not record the reply, so the next turn restates it. Codex and Gemini are not stopped early.
+- Tool results continue the CLI session like any new turn, so an agent loop
+  stays in one session — including frameworks that append a context message to
+  each request and drop it from the next. `tool_choice` is passed to the model
+  as an instruction on the turn, not enforced: a reply with no usable call
+  comes back as text. Emulation is less reliable than native tool calling, and
+  smaller models follow the contract less consistently. `/v1/messages` still
+  refuses caller-defined tools.
 - `temperature`, `max_tokens` and `reasoning_effort` are not passed to the CLIs.
 - A streamed request is answered in one piece once the CLI finishes.
 - Each CLI adds its own instructions to the prompt: Claude is given the caller's
@@ -1134,6 +1157,35 @@ the same way. A model without a pricing entry is recorded at $0.
 - Which models work depends on the subscription: Codex on a ChatGPT login, for
   example, refuses models that plan does not include, and the router returns
   the CLI's message.
+
+**Agent loops on a subscription.** With tool emulation, an agent framework
+that drives a model through tool calls (a CodeAct-style loop, where every turn
+is a tool call) can run on a subscription login unchanged. Point its
+OpenAI-compatible client at the router and name the model with the provider
+prefix the router routes on. For a LiteLLM-based caller:
+
+```dotenv
+# LiteLLM's openai/ prefix selects the OpenAI protocol; the rest is the router's model name.
+MODEL=openai/anthropic/claude-sonnet-4-6
+OPENAI_API_BASE=http://127.0.0.1:8080/v1
+OPENAI_API_KEY=mr-<a modelrouter key>
+```
+
+Each agent's first request starts a CLI session; every later turn resumes it and
+sends only the new tool result, so the CLI's prompt cache carries the history.
+In one multi-agent trace-analysis run on Sonnet 4.6 (37 calls, five agents), 32
+calls resumed a session, about 657k input tokens were cache reads against about
+3k sent uncached, and the ledger priced the run at $0.82 of API-equivalent
+spend. What to expect:
+
+- Most turns answer in a few seconds. A turn where the model thinks at length
+  before a short call can take one to three minutes, so keep the caller's
+  request timeout (LiteLLM's default is 600 s) above that.
+- A turn stopped at its tool call is metered with estimated output tokens,
+  which undercount thinking the CLI does not stream.
+- The emulated contract is followed less reliably than native tool calling; a
+  CodeAct-style loop recovers by retrying, at the cost of extra turns. Smaller
+  models follow it less consistently.
 
 **Where it can run.** The CLIs must be installed and logged in as the user
 modelrouter runs as. That makes it a host deployment (`modelrouter serve` or

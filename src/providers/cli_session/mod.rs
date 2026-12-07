@@ -18,10 +18,18 @@
 //! user/project gets its own working directory (the Claude CLI files sessions
 //! by directory). A remembered session is claimed by the request that resumes
 //! it, so two requests never drive one session at once.
+//!
+//! ## Tool calls
+//!
+//! A caller's tools are emulated in text (see [`tool_calls`]): the CLI is told
+//! about them in the system prompt and asks for calls with a JSON object the
+//! adapter returns as OpenAI `tool_calls`. Tool results continue the session
+//! like any other new turn.
 
 mod claude;
 mod codex;
 mod gemini;
+mod tool_calls;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -120,25 +128,44 @@ pub struct Transcript {
 
 impl Transcript {
     /// Read OpenAI-shaped chat messages. Content may be a string or an array
-    /// of text parts; anything else (images, tool calls) is refused, since a
-    /// CLI session cannot be handed it faithfully.
+    /// of text parts; anything else (images, documents) is refused, since a
+    /// CLI session cannot be handed it faithfully. Assistant tool calls and
+    /// `role: tool` results become text turns (see [`tool_calls`]).
     pub fn from_chat_messages(messages: &[Value]) -> anyhow::Result<Self> {
         let mut system = Vec::new();
         let mut turns = Vec::new();
+        // Tool results name the call they answer by id; label them with the
+        // tool's name as well.
+        let mut call_names: HashMap<&str, &str> = HashMap::new();
         for m in messages {
             let role = m["role"].as_str().unwrap_or_default();
-            if m.get("tool_calls").is_some_and(|c| !c.is_null()) || role == "tool" {
-                anyhow::bail!("subscription CLI sessions do not support tool calls");
-            }
             let text = content_text(&m["content"])?;
             match role {
                 "system" | "developer" => system.push(text),
-                "user" | "assistant" => turns.push(Turn { role: role.to_string(), text }),
+                "user" => turns.push(Turn { role: role.to_string(), text }),
+                "assistant" => {
+                    let calls = m["tool_calls"].as_array().map(Vec::as_slice).unwrap_or_default();
+                    for call in calls {
+                        if let (Some(id), Some(name)) =
+                            (call["id"].as_str(), call["function"]["name"].as_str())
+                        {
+                            call_names.insert(id, name);
+                        }
+                    }
+                    let text = tool_calls::assistant_text(&text, calls)?;
+                    turns.push(Turn { role: role.to_string(), text });
+                }
+                "tool" => {
+                    let id = m["tool_call_id"].as_str().unwrap_or_default();
+                    let name = call_names.get(id).copied().or_else(|| m["name"].as_str());
+                    let text = tool_calls::result_text(name, id, &text);
+                    turns.push(Turn { role: role.to_string(), text });
+                }
                 other => anyhow::bail!("unsupported message role {other:?}"),
             }
         }
-        if turns.last().map(|t| t.role.as_str()) != Some("user") {
-            anyhow::bail!("the last message must come from the user");
+        if !matches!(turns.last().map(|t| t.role.as_str()), Some("user" | "tool")) {
+            anyhow::bail!("the last message must come from the user or a tool");
         }
         let system = (!system.is_empty()).then(|| system.join("\n\n"));
         Ok(Transcript { system, turns })
@@ -146,9 +173,31 @@ impl Transcript {
 
     /// Fingerprint of the system prompt plus `turns[..len]`.
     fn prefix_hash(&self, len: usize) -> String {
+        self.hash_with(&self.turns[..len])
+    }
+
+    /// Fingerprint of the system prompt plus `turns`.
+    fn hash_with(&self, turns: &[Turn]) -> String {
         let mut h = Sha256::new();
-        h.update(serde_json::to_vec(&(&self.system, &self.turns[..len])).unwrap_or_default());
+        h.update(serde_json::to_vec(&(&self.system, turns)).unwrap_or_default());
         hex::encode(h.finalize())
+    }
+
+    /// Fingerprints a continuation of this transcript answered with `reply`
+    /// may begin with: the transcript plus the reply, and the same with any
+    /// number of the user turns just before the reply left out. Agent
+    /// frameworks append a context message to each request and drop it from
+    /// the history they send next; those continuations still resume the
+    /// session (whose copy of the dropped message is merely stale context).
+    fn held_hashes(&self, reply: Turn) -> Vec<String> {
+        let trailing_user = self.turns.iter().rev().take_while(|t| t.role == "user").count();
+        (0..=trailing_user)
+            .map(|dropped| {
+                let mut turns = self.turns[..self.turns.len() - dropped].to_vec();
+                turns.push(reply.clone());
+                self.hash_with(&turns)
+            })
+            .collect()
     }
 
     /// Length of the prefix ending at the last assistant turn — the
@@ -190,14 +239,19 @@ fn render(turns: &[Turn]) -> String {
         return only.text.clone();
     }
     let mut out = String::from(
-        "Continue this conversation. Earlier turns are given for context; reply \
-         only to the final user message.\n\n",
+        "The conversation so far is below. Write only the assistant's next reply \
+         to it: do not repeat the transcript, and do not write turns for the user \
+         or for a tool.\n\n<conversation>\n",
     );
     for t in turns {
-        let label = if t.role == "assistant" { "Assistant" } else { "User" };
-        out.push_str(&format!("{label}: {}\n\n", t.text));
+        // Tool results are already wrapped in their own element.
+        match t.role.as_str() {
+            "tool" => out.push_str(&format!("{}\n", t.text)),
+            role => out.push_str(&format!("<{role}>\n{}\n</{role}>\n", t.text)),
+        }
     }
-    out.trim_end().to_string()
+    out.push_str("</conversation>");
+    out
 }
 
 // ── Session store ─────────────────────────────────────────────────────────────
@@ -210,29 +264,47 @@ struct SessionKey {
     transcript: String,
 }
 
+/// A remembered CLI session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Held {
+    id: String,
+    /// The reply the caller received but the session did not save, because
+    /// the CLI was stopped as soon as the reply's tool call was complete. The
+    /// next turn restates it so the model sees its own call.
+    unsaved_reply: Option<String>,
+}
+
 /// Remembered CLI sessions, keyed by the transcript each one holds.
 #[derive(Default)]
 pub struct SessionStore {
-    entries: Mutex<HashMap<SessionKey, (String, Instant)>>,
+    entries: Mutex<HashMap<SessionKey, (Held, Instant)>>,
 }
 
 impl SessionStore {
     /// Take the session holding `key`'s transcript, if one is remembered and
     /// was used within `idle`. Taking it means a concurrent request with the
     /// same history starts its own session instead of sharing this one.
-    fn claim(&self, key: &SessionKey, idle: Duration) -> Option<String> {
+    fn claim(&self, key: &SessionKey, idle: Duration) -> Option<Held> {
         let mut entries = self.entries.lock().unwrap_or_else(|p| p.into_inner());
         entries.retain(|_, (_, used)| used.elapsed() < idle);
-        entries.remove(key).map(|(id, _)| id)
+        let (held, _) = entries.remove(key)?;
+        entries.retain(|_, (other, _)| other.id != held.id);
+        Some(held)
     }
 
-    fn remember(&self, key: SessionKey, session_id: String) {
+    /// File `held` under each of `keys`. Claiming it under any one takes it
+    /// out from under all of them.
+    fn remember(&self, keys: Vec<SessionKey>, held: Held) {
         let mut entries = self.entries.lock().unwrap_or_else(|p| p.into_inner());
-        entries.insert(key, (session_id, Instant::now()));
+        for key in keys {
+            entries.insert(key, (held.clone(), Instant::now()));
+        }
     }
 
+    /// The number of distinct sessions held.
     pub fn len(&self) -> usize {
-        self.entries.lock().unwrap_or_else(|p| p.into_inner()).len()
+        let entries = self.entries.lock().unwrap_or_else(|p| p.into_inner());
+        entries.values().map(|(held, _)| &held.id).collect::<std::collections::HashSet<_>>().len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -251,6 +323,9 @@ pub struct Invocation {
     /// The caller's system prompt.
     pub system: Option<String>,
     pub prompt: String,
+    /// Stream the answer so the call can be stopped early (the Claude CLI
+    /// only; the others ignore it).
+    pub stream: bool,
 }
 
 /// A CLI's answer.
@@ -289,9 +364,16 @@ struct Output {
     status: String,
     stdout: String,
     stderr: String,
+    /// The run was ended early because `stop` asked for it.
+    stopped: bool,
 }
 
-/// Run `program` with `args` in `dir`, feeding `stdin`. The vendor's API-key
+/// Decides, from each line of a CLI's output so far, whether the answer is
+/// complete enough to stop the CLI.
+type StopCheck<'a> = &'a mut (dyn FnMut(&str) -> bool + Send);
+
+/// Run `program` with `args` in `dir`, feeding `stdin`, and end it early
+/// once `stop` returns true for an output line. The vendor's API-key
 /// variables are dropped from the environment.
 async fn run(
     tool: Tool,
@@ -300,8 +382,9 @@ async fn run(
     dir: &Path,
     stdin: &str,
     timeout: Duration,
+    stop: Option<StopCheck<'_>>,
 ) -> anyhow::Result<Output> {
-    use tokio::io::AsyncWriteExt;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
 
     let mut cmd = tokio::process::Command::new(program);
     cmd.args(args)
@@ -319,15 +402,44 @@ async fn run(
     if let Some(mut input) = child.stdin.take() {
         input.write_all(stdin.as_bytes()).await?;
     }
-    let out = tokio::time::timeout(timeout, child.wait_with_output())
+    // Read stderr alongside stdout so neither pipe fills and stalls the CLI.
+    let mut err_pipe = child.stderr.take();
+    let stderr_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        if let Some(pipe) = err_pipe.as_mut() {
+            let _ = pipe.read_to_end(&mut buf).await;
+        }
+        String::from_utf8_lossy(&buf).into_owned()
+    });
+    let mut lines = tokio::io::BufReader::new(child.stdout.take().expect("stdout is piped")).lines();
+    let mut stop = stop;
+    let read = async {
+        let mut stdout = String::new();
+        let mut stopped = false;
+        while let Some(line) = lines.next_line().await? {
+            stdout.push_str(&line);
+            stdout.push('\n');
+            if stop.as_mut().is_some_and(|stop| stop(&line)) {
+                child.start_kill()?;
+                stopped = true;
+                break;
+            }
+        }
+        let status = child.wait().await?;
+        anyhow::Ok((stdout, stopped, status))
+    };
+    let (stdout, stopped, status) = tokio::time::timeout(timeout, read)
         .await
         .map_err(|_| anyhow::anyhow!("`{program}` did not answer within {}s", timeout.as_secs()))??;
-    Ok(Output {
-        success: out.status.success(),
-        status: out.status.to_string(),
-        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
-    })
+    // After a deliberate stop, a process the CLI started may still hold
+    // stderr open; the reply is already in hand, so do not wait for it.
+    let stderr = if stopped {
+        stderr_task.abort();
+        String::new()
+    } else {
+        stderr_task.await.unwrap_or_default()
+    };
+    Ok(Output { success: stopped || status.success(), status: status.to_string(), stdout, stderr, stopped })
 }
 
 fn truncate(s: &str, max: usize) -> &str {
@@ -408,9 +520,9 @@ impl CliSessionAdapter {
         }
     }
 
-    fn parse(&self, stdout: &str) -> anyhow::Result<Reply> {
+    fn parse(&self, stdout: &str, stopped: bool) -> anyhow::Result<Reply> {
         match self.tool {
-            Tool::Claude => claude::parse(stdout),
+            Tool::Claude => claude::parse(stdout, stopped),
             Tool::Codex => codex::parse(stdout),
             Tool::Gemini => gemini::parse(stdout),
         }
@@ -418,13 +530,25 @@ impl CliSessionAdapter {
 
     /// Answer `req`, resuming the caller's session when its history matches
     /// one this adapter is holding.
-    async fn converse(&self, req: &NormalizedRequest) -> anyhow::Result<Reply> {
-        // The routes gate tools on `supports_tools`; refuse here as well so
-        // no path can drop a caller's tools silently.
-        if req.tools.as_ref().is_some_and(|t| !t.is_empty()) {
-            anyhow::bail!("subscription CLI sessions do not support tool calls");
+    async fn converse(&self, req: &NormalizedRequest) -> anyhow::Result<CompletionResult> {
+        let mut transcript = Transcript::from_chat_messages(&req.messages)?;
+        let tools = req.tools.as_deref().unwrap_or_default();
+        if !tools.is_empty() {
+            // Part of the system prompt, and so of the session fingerprint: a
+            // changed tool set starts a new session.
+            let section = tool_calls::instructions(tools);
+            transcript.system = Some(match transcript.system.take() {
+                Some(system) => format!("{system}\n\n{section}"),
+                None => section,
+            });
         }
-        let transcript = Transcript::from_chat_messages(&req.messages)?;
+        let directive = (!tools.is_empty())
+            .then(|| tool_calls::choice_directive(req.tool_choice.as_ref()))
+            .flatten();
+        let with_directive = |prompt: String| match &directive {
+            Some(d) => format!("{prompt}\n\n{d}"),
+            None => prompt,
+        };
         let scope = req.session_scope.clone().unwrap_or_default();
         let key = |transcript_hash: String| SessionKey {
             scope: scope.clone(),
@@ -436,20 +560,37 @@ impl CliSessionAdapter {
         let resumed = transcript.resumable_prefix().and_then(|len| {
             self.sessions
                 .claim(&key(transcript.prefix_hash(len)), self.idle)
-                .map(|id| (id, len))
+                .map(|held| (held, len))
         });
+        // With tools in play the Claude CLI's answer is streamed and the CLI
+        // stopped once a tool call is complete: nothing else ends the turn,
+        // and a model left to run on writes further calls and their invented
+        // results, sometimes for minutes.
+        let calls_allowed = !tools.is_empty() && !tool_calls::forbidden(req.tool_choice.as_ref());
+        let stream = calls_allowed && self.tool == Tool::Claude;
         let inv = match &resumed {
-            Some((id, len)) => Invocation {
-                model: req.model.clone(),
-                resume: Some(id.clone()),
-                system: transcript.system.clone(),
-                prompt: render_new(&transcript.turns[*len..]),
-            },
+            Some((held, len)) => {
+                let mut prompt = render_new(&transcript.turns[*len..]);
+                if let Some(unsaved) = &held.unsaved_reply {
+                    prompt = format!(
+                        "(Your previous reply, restated because this session did not \
+                         record it:)\n<assistant>\n{unsaved}\n</assistant>\n\n{prompt}"
+                    );
+                }
+                Invocation {
+                    model: req.model.clone(),
+                    resume: Some(held.id.clone()),
+                    system: transcript.system.clone(),
+                    prompt: with_directive(prompt),
+                    stream,
+                }
+            }
             None => Invocation {
                 model: req.model.clone(),
                 resume: None,
                 system: transcript.system.clone(),
-                prompt: render(&transcript.turns),
+                prompt: with_directive(render(&transcript.turns)),
+                stream,
             },
         };
         tracing::debug!(
@@ -461,8 +602,17 @@ impl CliSessionAdapter {
 
         let dir = self.session_dir(&scope)?;
         let _permit = self.permits.acquire().await?;
-        let out = run(self.tool, &self.program, &self.args(&inv), &dir, &self.stdin(&inv), self.timeout).await?;
-        let reply = match self.parse(&out.stdout) {
+        let mut streamed = String::new();
+        let mut call_complete = |line: &str| {
+            let Some(delta) = claude::text_delta(line) else { return false };
+            streamed.push_str(&delta);
+            // A call can only have just completed if this piece closed something.
+            (delta.contains('>') || delta.contains('}'))
+                && !tool_calls::parse_reply(unwrap_replayed_reply(&streamed), tools).calls.is_empty()
+        };
+        let stop: Option<StopCheck<'_>> = if inv.stream { Some(&mut call_complete) } else { None };
+        let out = run(self.tool, &self.program, &self.args(&inv), &dir, &self.stdin(&inv), self.timeout, stop).await?;
+        let reply = match self.parse(&out.stdout, out.stopped) {
             Ok(reply) if out.success => reply,
             // The CLI said what went wrong: that is the useful message.
             Err(e) if e.is::<VendorError>() => return Err(e),
@@ -478,15 +628,37 @@ impl CliSessionAdapter {
             }
         };
 
-        // Remember the session under the transcript it now holds, so the
-        // caller's next turn resumes it.
+        let text = unwrap_replayed_reply(&reply.text);
+        let parsed = if calls_allowed {
+            tool_calls::parse_reply(text, tools)
+        } else {
+            tool_calls::Parsed { content: text.to_string(), calls: Vec::new() }
+        };
+
+        // Remember the session under the transcript it now holds — the reply
+        // in the form the caller will send it back — so the next turn resumes it.
         if let Some(id) = reply.session_id.clone().or_else(|| inv.resume.clone()) {
-            let mut held = transcript.clone();
-            held.turns.push(Turn { role: "assistant".into(), text: reply.text.clone() });
-            let len = held.turns.len();
-            self.sessions.remember(key(held.prefix_hash(len)), id);
+            let text = tool_calls::assistant_text(&parsed.content, &parsed.calls)?;
+            let unsaved_reply = out.stopped.then(|| text.clone());
+            let keys = transcript
+                .held_hashes(Turn { role: "assistant".into(), text })
+                .into_iter()
+                .map(key)
+                .collect();
+            self.sessions.remember(keys, Held { id, unsaved_reply });
         }
-        Ok(reply)
+        Ok(reply.into_completion(parsed))
+    }
+}
+
+/// A replayed transcript is framed in `<conversation>` tags, and a model
+/// sometimes answers in kind, wrapping its reply in `<assistant>` and running
+/// on into further turns. Keep only the reply itself.
+fn unwrap_replayed_reply(text: &str) -> &str {
+    let trimmed = text.trim_start();
+    match trimmed.strip_prefix("<assistant>") {
+        Some(inner) => inner.split("</assistant>").next().unwrap_or(inner).trim(),
+        None => text,
     }
 }
 
@@ -515,17 +687,18 @@ fn shellexpand_home(path: &str) -> String {
 }
 
 impl Reply {
-    fn into_completion(self) -> CompletionResult {
+    fn into_completion(self, parsed: tool_calls::Parsed) -> CompletionResult {
+        let has_calls = !parsed.calls.is_empty();
         CompletionResult {
-            content: self.text,
+            content: parsed.content,
             prompt_tokens: self.input_tokens,
             completion_tokens: self.output_tokens,
-            finish_reason: "stop".into(),
+            finish_reason: if has_calls { "tool_calls" } else { "stop" }.into(),
             cache_read_tokens: self.cache_read_tokens,
             cache_write_tokens: self.cache_write_tokens,
             reasoning_tokens: self.reasoning_tokens,
             ttft_ms: None,
-            tool_calls: None,
+            tool_calls: has_calls.then_some(Value::Array(parsed.calls)),
         }
     }
 }
@@ -533,7 +706,12 @@ impl Reply {
 #[async_trait::async_trait]
 impl ProviderAdapter for CliSessionAdapter {
     async fn complete(&self, req: &NormalizedRequest) -> anyhow::Result<CompletionResult> {
-        Ok(self.converse(req).await?.into_completion())
+        self.converse(req).await
+    }
+
+    /// Tools are emulated in text, so every model can take them.
+    fn supports_tools(&self, _model: &str) -> bool {
+        true
     }
 
     /// The CLIs answer in one piece here, so the stream is the finished
