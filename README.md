@@ -1158,6 +1158,35 @@ the same way. A model without a pricing entry is recorded at $0.
   example, refuses models that plan does not include, and the router returns
   the CLI's message.
 
+**Agent loops on a subscription.** With tool emulation, an agent framework
+that drives a model through tool calls (a CodeAct-style loop, where every turn
+is a tool call) can run on a subscription login unchanged. Point its
+OpenAI-compatible client at the router and name the model with the provider
+prefix the router routes on. For a LiteLLM-based caller:
+
+```dotenv
+# LiteLLM's openai/ prefix selects the OpenAI protocol; the rest is the router's model name.
+MODEL=openai/anthropic/claude-sonnet-4-6
+OPENAI_API_BASE=http://127.0.0.1:8080/v1
+OPENAI_API_KEY=mr-<a modelrouter key>
+```
+
+Each agent's first request starts a CLI session; every later turn resumes it and
+sends only the new tool result, so the CLI's prompt cache carries the history.
+In one multi-agent trace-analysis run on Sonnet 4.6 (37 calls, five agents), 32
+calls resumed a session, about 657k input tokens were cache reads against about
+3k sent uncached, and the ledger priced the run at $0.82 of API-equivalent
+spend. What to expect:
+
+- Most turns answer in a few seconds. A turn where the model thinks at length
+  before a short call can take one to three minutes, so keep the caller's
+  request timeout (LiteLLM's default is 600 s) above that.
+- A turn stopped at its tool call is metered with estimated output tokens,
+  which undercount thinking the CLI does not stream.
+- The emulated contract is followed less reliably than native tool calling; a
+  CodeAct-style loop recovers by retrying, at the cost of extra turns. Smaller
+  models follow it less consistently.
+
 **Where it can run.** The CLIs must be installed and logged in as the user
 modelrouter runs as. That makes it a host deployment (`modelrouter serve` or
 `install-service`): the Docker images contain no CLIs or logins, and Claude
