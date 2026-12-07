@@ -431,13 +431,15 @@ async fn run(
     let (stdout, stopped, status) = tokio::time::timeout(timeout, read)
         .await
         .map_err(|_| anyhow::anyhow!("`{program}` did not answer within {}s", timeout.as_secs()))??;
-    Ok(Output {
-        success: stopped || status.success(),
-        status: status.to_string(),
-        stdout,
-        stderr: stderr_task.await.unwrap_or_default(),
-        stopped,
-    })
+    // After a deliberate stop, a process the CLI started may still hold
+    // stderr open; the reply is already in hand, so do not wait for it.
+    let stderr = if stopped {
+        stderr_task.abort();
+        String::new()
+    } else {
+        stderr_task.await.unwrap_or_default()
+    };
+    Ok(Output { success: stopped || status.success(), status: status.to_string(), stdout, stderr, stopped })
 }
 
 fn truncate(s: &str, max: usize) -> &str {

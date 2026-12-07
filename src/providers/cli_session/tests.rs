@@ -849,7 +849,9 @@ fn claude_reads_text_deltas_and_streams() {
 }
 
 /// A stand-in streaming `claude`: logs its prompt, streams a tool call, then
-/// hangs — only stopping it early lets the request finish in time.
+/// hangs — only stopping it early lets the request finish in time. The
+/// `sleep` runs as a child holding stderr open (it is not the last command,
+/// so no shell execs it in place), as a CLI's own subprocesses might.
 #[cfg(unix)]
 fn streaming_claude(dir: &Path) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
@@ -877,6 +879,7 @@ n=$(ls "$here" | grep -c '^prompt-')
 { echo "ARGS $*"; cat; } > "$here/prompt-$n"
 sed "s/SESSION/$session/" "$here/events.jsonl"
 sleep 30
+echo '{"type":"never"}'
 "#,
     )
     .unwrap();
