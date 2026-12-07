@@ -818,6 +818,21 @@ async fn ledger_rows(db: &Arc<dyn DatabaseProvider>) -> Vec<modelrouter::db::mod
     rows
 }
 
+/// Ledger rows are written asynchronously, so their read-back order need not
+/// match the request order. Checks that three fingerprints are two equal and
+/// one distinct, whatever their order, and returns the shared one.
+fn shared_of_two_alike_one_different<'a>(fps: &[&'a str]) -> &'a str {
+    assert_eq!(fps.len(), 3, "{fps:?}");
+    let mut counts: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
+    for fp in fps {
+        *counts.entry(fp).or_default() += 1;
+    }
+    let mut sizes: Vec<usize> = counts.values().copied().collect();
+    sizes.sort_unstable();
+    assert_eq!(sizes, vec![1, 2], "two identical requests share one fingerprint, the other differs: {fps:?}");
+    counts.into_iter().find(|&(_, n)| n == 2).map(|(fp, _)| fp).unwrap()
+}
+
 #[tokio::test]
 async fn identical_uncached_requests_share_a_fingerprint_and_different_ones_do_not() {
     // The cache is off, so every call is a real (mock) provider call.
@@ -846,9 +861,12 @@ async fn identical_uncached_requests_share_a_fingerprint_and_different_ones_do_n
     let rows = ledger_rows(&db).await;
     assert!(rows.iter().all(|r| !r.cache_hit), "the cache is off in this test");
     let fps: Vec<&str> = rows.iter().map(|r| r.request_fingerprint.as_deref().unwrap()).collect();
-    assert_eq!(fps[0], fps[1], "the same request under a different correlation id is one fingerprint");
-    assert_ne!(fps[0], fps[2], "a different prompt is a different fingerprint");
-    assert!(fps[0].starts_with("completion:"), "the fingerprint is the completion cache key: {}", fps[0]);
+    // The same request under a different correlation id is one fingerprint; a
+    // different prompt is a different one.
+    let shared = shared_of_two_alike_one_different(&fps);
+    for fp in &fps {
+        assert!(fp.starts_with("completion:"), "the fingerprint is the completion cache key: {fp}");
+    }
 
     let groups = CostRepository::duplicate_requests(
         &*db,
@@ -860,7 +878,7 @@ async fn identical_uncached_requests_share_a_fingerprint_and_different_ones_do_n
     .await
     .unwrap();
     assert_eq!(groups.len(), 1);
-    assert_eq!(groups[0].request_fingerprint, fps[0]);
+    assert_eq!(groups[0].request_fingerprint, shared);
     assert_eq!((groups[0].requests, groups[0].cache_hits), (2, 0));
     assert_eq!(groups[0].correlation_ids, vec!["run-1".to_string(), "run-2".to_string()]);
 }
@@ -905,9 +923,10 @@ async fn search_rows_carry_the_search_fingerprint() {
 
     let rows = ledger_rows(&db).await;
     let fps: Vec<&str> = rows.iter().map(|r| r.request_fingerprint.as_deref().unwrap()).collect();
-    assert!(fps[0].starts_with("search:"), "{}", fps[0]);
-    assert_eq!(fps[0], fps[1]);
-    assert_ne!(fps[0], fps[2]);
+    shared_of_two_alike_one_different(&fps);
+    for fp in &fps {
+        assert!(fp.starts_with("search:"), "{fp}");
+    }
 }
 
 #[tokio::test]
