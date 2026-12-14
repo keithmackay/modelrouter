@@ -14,13 +14,19 @@
     {{ global_card | safe }}
 </div>
 <div id="tab-projects" style="display:none;">
+    <p class="project-budget-help" style="color:#555;font-size:0.9rem;margin:0 0 0.75rem;">
+        A project is the name on an API key, so create the key first: on the
+        <a href="/admin/keys">Keys</a> page, enter the user and the project name.
+        The project then gets a card here, where you add its limit. A project rule
+        applies to every key whose project name matches exactly, case included.
+    </p>
     {% if project_cards %}
         <input type="search" placeholder="Filter projects…" aria-label="Filter projects"
             style="padding:0.35rem 0.6rem;border:1px solid #ccc;border-radius:4px;font-size:0.85rem;width:220px;margin-bottom:0.75rem;"
             data-filter-cards="tab-projects">
         {{ project_cards | safe }}
     {% else %}
-        <p style="color:#999;">No project keys found. Create API keys with a project name to add project budgets.</p>
+        <p style="color:#999;">No projects yet. Create an API key with a project name on the <a href="/admin/keys">Keys</a> page, and the project will appear here.</p>
     {% endif %}
 </div>
 <div id="tab-users" style="display:none;">

@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Week of 2026-12-14
+
+**Fixes**
+- The Budgets page's Projects tab explains that a project is the name on an API key, so the key comes first: create it on the Keys page and the project's budget card appears. Creating a budget never added a key, which made it look as if a new project had not saved.
+
 ### Week of 2026-11-09
 
 **Features**
