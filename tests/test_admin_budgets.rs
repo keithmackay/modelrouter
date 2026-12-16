@@ -441,3 +441,13 @@ async fn post_create_budget_rate_rpm() {
     let rule = rules.first().unwrap();
     assert_eq!(rule.rate_rpm, Some(60));
 }
+
+#[tokio::test]
+async fn budgets_page_explains_that_project_keys_come_first() {
+    let (server, settings, _db) = build_server().await;
+    let (hk, hv) = cookie(&jwt(&settings, "admin"));
+    let html = server.get("/admin/budgets").add_header(hk, hv).await.text();
+    assert!(html.contains("create the key first"), "projects tab should explain the order");
+    assert!(html.contains("No projects yet"), "empty projects tab should point at the Keys page");
+    assert!(html.contains(r#"<a href="/admin/keys">Keys</a>"#));
+}
