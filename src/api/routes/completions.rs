@@ -510,6 +510,7 @@ async fn chat_completions_inner(
         experiment_id,
         experiment_variant: experiment_variant.clone(),
         request_fingerprint: request_fingerprint.clone(),
+        tokens_estimated: result.tokens_estimated,
     })
     .await;
 
@@ -1160,6 +1161,8 @@ struct CompletionLogCtx {
     experiment_id: Option<i64>,
     experiment_variant: Option<String>,
     request_fingerprint: String,
+    /// The counts are an estimate rather than the provider's report.
+    tokens_estimated: bool,
 }
 
 /// Write the prompt row and the cost-ledger row before the response is
@@ -1184,7 +1187,7 @@ async fn write_completion_logging(ctx: CompletionLogCtx) {
         experiment_id: ctx.experiment_id,
         experiment_variant: ctx.experiment_variant.clone(),
         call_kind: crate::db::models::CallKind::Chat,
-        tokens_estimated: false,
+        tokens_estimated: ctx.tokens_estimated,
         cache_read_tokens: ctx.cache_read_tokens as i64,
         cache_write_tokens: ctx.cache_write_tokens as i64,
         request_fingerprint: Some(ctx.request_fingerprint.clone()),
@@ -1407,7 +1410,7 @@ pub(crate) async fn record_cache_hit(
             experiment_id: None,
             experiment_variant: None,
             call_kind: crate::db::models::CallKind::Chat,
-            tokens_estimated: false,
+            tokens_estimated: result.tokens_estimated,
             cache_read_tokens: result.cache_read_tokens as i64,
             cache_write_tokens: result.cache_write_tokens as i64,
             request_fingerprint: ctx.request_fingerprint.clone(),
@@ -1516,6 +1519,9 @@ pub struct ReportedUsage {
     pub cache_write_tokens: u32,
     /// `completion_tokens_details.reasoning_tokens`, when reported.
     pub reasoning_tokens: Option<u32>,
+    /// The router's own `tokens_estimated` extension: the counts are an
+    /// estimate (a stream the router replays from an estimated result).
+    pub estimated: bool,
 }
 
 /// What one SSE chunk contributed to a stream's accounting.
@@ -1576,6 +1582,7 @@ pub fn parse_sse_chunk(chunk: &[u8]) -> SseChunkInfo {
                 reasoning_tokens: usage["completion_tokens_details"]["reasoning_tokens"]
                     .as_u64()
                     .map(|n| n as u32),
+                estimated: usage["tokens_estimated"] == true,
             });
         }
     }
@@ -1762,7 +1769,7 @@ impl StreamLogger {
                     u.cached_tokens,
                     u.cache_write_tokens,
                     u.reasoning_tokens,
-                    false,
+                    u.estimated,
                 ),
                 None => (
                     (self.ctx.messages_json.chars().count() / 4) as u32,
@@ -1918,7 +1925,7 @@ async fn write_stream_ledger(ctx: StreamLogCtx, s: StreamSettlement) {
         call_kind: crate::db::models::CallKind::Chat,
         tokens_estimated: s.tokens_estimated,
         cache_read_tokens: s.cache_read_tokens as i64,
-        cache_write_tokens: 0,
+        cache_write_tokens: s.cache_write_tokens as i64,
         request_fingerprint: Some(ctx.request_fingerprint.clone()),
     };
 
@@ -2240,6 +2247,7 @@ fn completion_tokens(result: &crate::providers::adapter::CompletionResult) -> To
         cache_read: result.cache_read_tokens,
         cache_write: result.cache_write_tokens,
         reasoning: result.reasoning_tokens,
+        estimated: result.tokens_estimated,
         ..TokenMeta::new(result.prompt_tokens, result.completion_tokens)
     }
 }
@@ -2640,7 +2648,7 @@ mod sse_chunk_tests {
         assert_eq!(info.finish_reason.as_deref(), Some("stop"));
         assert_eq!(
             info.usage,
-            Some(ReportedUsage { prompt_tokens: 12, completion_tokens: 2, cached_tokens: 4, cache_write_tokens: 0, reasoning_tokens: None })
+            Some(ReportedUsage { prompt_tokens: 12, completion_tokens: 2, cached_tokens: 4, cache_write_tokens: 0, reasoning_tokens: None, estimated: false })
         );
         assert!(info.done);
     }
@@ -2651,6 +2659,14 @@ mod sse_chunk_tests {
         let usage = parse_sse_chunk(chunk.as_bytes()).usage.unwrap();
         assert_eq!(usage.cached_tokens, 10);
         assert_eq!(usage.cache_write_tokens, 300);
+    }
+
+    #[test]
+    fn reads_the_routers_own_estimate_flag() {
+        let flagged = "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":2,\"tokens_estimated\":true}}\n\n";
+        assert!(parse_sse_chunk(flagged.as_bytes()).usage.unwrap().estimated);
+        let plain = "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":2}}\n\n";
+        assert!(!parse_sse_chunk(plain.as_bytes()).usage.unwrap().estimated);
     }
 
     #[test]

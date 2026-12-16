@@ -454,6 +454,7 @@ pub fn parse_response(v: serde_json::Value) -> anyhow::Result<CompletionResult> 
         reasoning_tokens: parsed.usage.completion_tokens_details.reasoning_tokens,
         ttft_ms: None,
         tool_calls: choice.message.tool_calls.filter(|tc| tc.as_array().is_some_and(|a| !a.is_empty())),
+        tokens_estimated: false,
     })
 }
 

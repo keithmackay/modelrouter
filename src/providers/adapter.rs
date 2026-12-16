@@ -95,6 +95,11 @@ pub struct CompletionResult {
     /// deserializable.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_calls: Option<serde_json::Value>,
+    /// The token counts are an estimate rather than the provider's report
+    /// (the ledger's `tokens_estimated`), e.g. a CLI call the router stopped
+    /// before the CLI reported its usage.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub tokens_estimated: bool,
 }
 
 impl CompletionResult {

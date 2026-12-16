@@ -328,3 +328,69 @@ async fn cli_providers_do_not_exist_unless_the_mode_is_on() {
     assert!(resp.status_code().is_client_error() || resp.status_code().is_server_error());
     assert!(calls(tmp.path()).is_empty(), "no CLI ran");
 }
+
+/// A streaming fake `claude` that writes a tool call and then hangs, so the
+/// router has to stop it: such a turn's output tokens are estimated.
+fn stopping_claude(dir: &Path) {
+    let events = [
+        json!({"type": "system", "subtype": "init", "session_id": "c-1"}),
+        json!({"type": "stream_event", "session_id": "c-1", "event": {"type": "message_start",
+            "message": {"usage": {"input_tokens": 10, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 400}}}}),
+        json!({"type": "stream_event", "session_id": "c-1", "event": {"type": "content_block_delta",
+            "delta": {"type": "text_delta", "text": "<tool_call name=\"run\">\n<argument name=\"code\">\n1+1\n</argument>\n</tool_call>"}}}),
+    ];
+    let lines: Vec<String> = events.iter().map(Value::to_string).collect();
+    std::fs::write(dir.join("events.jsonl"), lines.join("\n") + "\n").unwrap();
+    script(
+        dir,
+        "claude",
+        r#"cat >/dev/null
+cat "$(dirname "$0")/events.jsonl"
+sleep 30
+echo done
+"#,
+    );
+}
+
+#[tokio::test]
+async fn a_turn_stopped_at_its_tool_call_is_metered_as_estimated() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (server, db) = app(tmp.path(), true).await;
+    stopping_claude(tmp.path());
+    let tools = json!([{"type": "function", "function": {"name": "run", "parameters": {"type": "object"}}}]);
+
+    for stream in [false, true] {
+        let resp = chat(&server, json!({
+            "model": "anthropic/claude-sonnet-4-6",
+            "stream": stream,
+            "messages": [{"role": "user", "content": format!("add, stream={stream}")}],
+            "tools": tools,
+        }))
+        .await;
+        resp.assert_status_ok();
+        if !stream {
+            let body: Value = resp.json();
+            assert_eq!(body["choices"][0]["finish_reason"], "tool_calls", "{body}");
+            assert_eq!(body["x_router"]["tokens"]["estimated"], true, "{body}");
+            assert_eq!(body["usage"]["tokens_estimated"], true, "{body}");
+        }
+    }
+
+    let rows = ledger(&db, 2).await;
+    assert_eq!(rows.len(), 2);
+    for row in &rows {
+        assert_eq!(row.provider, "claude-cli");
+        assert!(row.tokens_estimated, "stopped turns are estimated: {row:?}");
+        // The whole prompt, the cache write included, and the write itself,
+        // priced as such on the streamed and the non-streamed path alike.
+        assert_eq!((row.tokens_in, row.cache_write_tokens), (410, 400), "{row:?}");
+        let expected = CostCalculator::new().calculate_whole_prompt(
+            "claude-sonnet-4-6",
+            410,
+            row.tokens_out as u32,
+            0,
+            400,
+        );
+        assert!((row.cost_usd - expected).abs() < 1e-12, "{row:?} vs {expected}");
+    }
+}

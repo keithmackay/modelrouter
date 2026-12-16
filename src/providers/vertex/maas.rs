@@ -69,6 +69,7 @@ pub fn parse_response(v: serde_json::Value) -> anyhow::Result<CompletionResult> 
             .as_array()
             .filter(|tc| !tc.is_empty())
             .map(|tc| serde_json::Value::Array(tc.clone())),
+            tokens_estimated: false,
     })
 }
 

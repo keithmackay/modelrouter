@@ -309,7 +309,9 @@ async fn a_continued_conversation_resumes_its_session_with_only_the_new_turn() {
         .await
         .unwrap();
     assert_eq!(first.content, "echo:q1 ");
-    assert_eq!((first.prompt_tokens, first.completion_tokens, first.cache_read_tokens), (5, 2, 1));
+    // The whole prompt: 5 uncached + 1 cached.
+    assert_eq!((first.prompt_tokens, first.completion_tokens, first.cache_read_tokens), (6, 2, 1));
+    assert!(!first.tokens_estimated, "a finished call reports its own usage");
 
     let second = adapter
         .complete(&request(
@@ -903,6 +905,7 @@ async fn a_streamed_tool_call_stops_the_cli_and_the_next_turn_restates_it() {
     assert_eq!(answer.content, "Running.");
     assert_eq!(args_of(&answer.tool_calls.as_ref().unwrap()[0]), json!({"code": "1+1"}));
     assert_eq!(answer.prompt_tokens, 9);
+    assert!(answer.tokens_estimated, "a stopped turn's output tokens are estimated");
     assert!(prompt(tmp.path(), 0).contains("--output-format stream-json"));
 
     let calls = answer.tool_calls.unwrap();
@@ -933,4 +936,36 @@ async fn a_streamed_tool_call_stops_the_cli_and_the_next_turn_restates_it() {
     let err = adapter.complete(&plain).await.unwrap_err().to_string();
     assert!(err.contains("unreadable") || err.contains("did not answer"), "{err}");
     assert!(!prompt(tmp.path(), 2).contains("stream-json"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_replayed_stream_flags_estimated_usage_and_names_cache_writes() {
+    use futures::StreamExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut adapter = adapter_with(&streaming_claude(tmp.path()), &tmp.path().join("work"));
+    adapter.timeout = Duration::from_secs(10);
+    let mut req = request(json!([{"role": "user", "content": "add"}]), 1, None);
+    req.tools = Some(vec![tool("run")]);
+    let mut stream = adapter.stream(&req).await.unwrap();
+    let mut sse = String::new();
+    while let Some(chunk) = stream.next().await {
+        sse.push_str(std::str::from_utf8(&chunk.unwrap()).unwrap());
+    }
+    let usage = crate::api::routes::completions::parse_sse_chunk(sse.as_bytes()).usage.unwrap();
+    assert!(usage.estimated, "{sse}");
+
+    // A finished call: not estimated, and its cache writes are named, not
+    // only folded into prompt_tokens.
+    let result = CompletionResult {
+        prompt_tokens: 36,
+        completion_tokens: 2,
+        cache_read_tokens: 1,
+        cache_write_tokens: 30,
+        ..Default::default()
+    };
+    let chunk = format!("data: {}\n\n", usage_chunk(&result, "id", "m", 0));
+    let usage = crate::api::routes::completions::parse_sse_chunk(chunk.as_bytes()).usage.unwrap();
+    assert_eq!((usage.prompt_tokens, usage.cached_tokens, usage.cache_write_tokens), (36, 1, 30));
+    assert!(!usage.estimated);
 }

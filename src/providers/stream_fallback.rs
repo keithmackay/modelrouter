@@ -161,6 +161,7 @@ mod tests {
             reasoning_tokens: None,
             ttft_ms: Some(900),
             tool_calls: None,
+            tokens_estimated: false,
         };
         let text = body(completion_sse(&result, "m")).await;
         let events: Vec<&str> = text.split("\n\n").filter(|e| !e.is_empty()).collect();

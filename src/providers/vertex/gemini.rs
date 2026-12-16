@@ -103,6 +103,7 @@ pub fn parse_response(v: serde_json::Value) -> anyhow::Result<CompletionResult> 
         // The adapter, which timed the HTTP send, fills this in.
         ttft_ms: None,
         tool_calls: None,
+        tokens_estimated: false,
     })
 }
 
