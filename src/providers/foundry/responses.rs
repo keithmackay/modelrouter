@@ -309,6 +309,7 @@ pub fn parse_response(v: Value) -> anyhow::Result<CompletionResult> {
         reasoning_tokens: count(&usage["completion_tokens_details"]["reasoning_tokens"]),
         ttft_ms: None,
         tool_calls: (!tool_calls.is_empty()).then(|| Value::Array(tool_calls)),
+        tokens_estimated: false,
     })
 }
 

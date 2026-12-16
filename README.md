@@ -1137,8 +1137,10 @@ the same way. A model without a pricing entry is recorded at $0.
   the Claude CLI's answer is streamed and the CLI is stopped as soon as the
   call is complete. Such a turn reports its input and cache tokens as usual,
   but its output tokens are estimated from the streamed text (about four
-  characters a token) and undercount thinking the CLI does not stream, and the
-  session does not record the reply, so the next turn restates it. Codex and Gemini are not stopped early.
+  characters a token) and undercount thinking the CLI does not stream; the
+  ledger row, the usage event (`tokens.estimated`) and the response
+  (`x_router.tokens.estimated`) flag the counts as estimated. The session does
+  not record the reply, so the next turn restates it. Codex and Gemini are not stopped early.
 - Tool results continue the CLI session like any new turn, so an agent loop
   stays in one session — including frameworks that append a context message to
   each request and drop it from the next. `tool_choice` is passed to the model
@@ -1182,7 +1184,7 @@ spend. What to expect:
   before a short call can take one to three minutes, so keep the caller's
   request timeout (LiteLLM's default is 600 s) above that.
 - A turn stopped at its tool call is metered with estimated output tokens,
-  which undercount thinking the CLI does not stream.
+  flagged as estimated, which undercount thinking the CLI does not stream.
 - The emulated contract is followed less reliably than native tool calling; a
   CodeAct-style loop recovers by retrying, at the cost of extra turns. Smaller
   models follow it less consistently.

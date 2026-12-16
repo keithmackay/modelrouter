@@ -448,6 +448,7 @@ pub(crate) fn completion_from_response(body: serde_json::Value) -> anyhow::Resul
             .map(|n| n as u32),
         ttft_ms: None,
         tool_calls: tool_calls_from_content(&parsed.content),
+        tokens_estimated: false,
     })
 }
 

@@ -339,6 +339,9 @@ pub struct Reply {
     pub cache_read_tokens: u32,
     pub cache_write_tokens: u32,
     pub reasoning_tokens: Option<u32>,
+    /// The counts are the router's estimate: the CLI was stopped before it
+    /// reported its usage.
+    pub estimated: bool,
 }
 
 /// An error the CLI itself reported (a refused model, a login problem), as
@@ -691,7 +694,8 @@ impl Reply {
         let has_calls = !parsed.calls.is_empty();
         CompletionResult {
             content: parsed.content,
-            prompt_tokens: self.input_tokens,
+            // The CLIs report the uncached share; the result carries the whole prompt.
+            prompt_tokens: self.input_tokens + self.cache_read_tokens + self.cache_write_tokens,
             completion_tokens: self.output_tokens,
             finish_reason: if has_calls { "tool_calls" } else { "stop" }.into(),
             cache_read_tokens: self.cache_read_tokens,
@@ -699,6 +703,7 @@ impl Reply {
             reasoning_tokens: self.reasoning_tokens,
             ttft_ms: None,
             tool_calls: has_calls.then_some(Value::Array(parsed.calls)),
+            tokens_estimated: self.estimated,
         }
     }
 }
@@ -746,22 +751,30 @@ impl ProviderAdapter for CliSessionAdapter {
 
 /// The OpenAI usage chunk for a replayed stream. `prompt_tokens` is the whole
 /// prompt, cache reads and writes included, with the reads also reported as
-/// `cached_tokens` — the shape the stream metering reads.
+/// `cached_tokens` and the writes as `cache_creation_tokens`, plus the
+/// router's `tokens_estimated` when the counts are an estimate — the shape the
+/// stream metering reads.
 fn usage_chunk(result: &CompletionResult, id: &str, model: &str, created: i64) -> Value {
-    serde_json::json!({
+    let mut chunk = serde_json::json!({
         "id": id,
         "object": "chat.completion.chunk",
         "created": created,
         "model": model,
         "choices": [],
         "usage": {
-            "prompt_tokens": result.prompt_tokens + result.cache_read_tokens + result.cache_write_tokens,
+            "prompt_tokens": result.prompt_tokens,
             "completion_tokens": result.completion_tokens,
-            "total_tokens": result.prompt_tokens + result.cache_read_tokens
-                + result.cache_write_tokens + result.completion_tokens,
-            "prompt_tokens_details": {"cached_tokens": result.cache_read_tokens},
+            "total_tokens": result.prompt_tokens + result.completion_tokens,
+            "prompt_tokens_details": {
+                "cached_tokens": result.cache_read_tokens,
+                "cache_creation_tokens": result.cache_write_tokens,
+            },
         },
-    })
+    });
+    if result.tokens_estimated {
+        chunk["usage"]["tokens_estimated"] = Value::Bool(true);
+    }
+    chunk
 }
 
 #[cfg(test)]

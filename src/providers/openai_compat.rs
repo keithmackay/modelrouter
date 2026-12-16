@@ -158,6 +158,7 @@ impl ProviderAdapter for OpenAICompatAdapter {
             reasoning_tokens: parsed.usage.completion_tokens_details.reasoning_tokens,
             ttft_ms: Some(ttft_ms),
             tool_calls: choice.message.tool_calls.filter(|tc| !tc.is_null()),
+            tokens_estimated: false,
         })
     }
 

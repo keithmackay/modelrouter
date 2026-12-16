@@ -102,6 +102,7 @@ pub fn parse_response(v: serde_json::Value) -> anyhow::Result<CompletionResult> 
         ttft_ms: None,
         finish_reason: map_stop_reason(v["stop_reason"].as_str().unwrap_or("end_turn")),
         tool_calls: tool_calls_from_content(&v["content"]),
+        tokens_estimated: false,
     })
 }
 

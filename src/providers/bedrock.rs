@@ -220,6 +220,7 @@ impl ProviderAdapter for BedrockAdapter {
             // is in — there is no header/body split to time, so no TTFT.
             ttft_ms: None,
             tool_calls: None,
+            tokens_estimated: false,
         })
     }
 

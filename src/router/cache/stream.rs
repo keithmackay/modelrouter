@@ -151,6 +151,8 @@ impl ChatStreamCapture {
                 .map(|n| n as u32),
             ttft_ms: None,
             tool_calls,
+            // The router's own flag on a usage chunk it replays from an estimate.
+            tokens_estimated: usage["tokens_estimated"] == true,
         })
     }
 }

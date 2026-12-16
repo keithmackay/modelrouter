@@ -99,6 +99,7 @@ fn parse_stopped(events: &[Value]) -> Reply {
         output_tokens: estimate(text.len() + thinking_chars),
         reasoning_tokens: (thinking_chars > 0).then(|| estimate(thinking_chars)),
         text,
+        estimated: true,
     }
 }
 
@@ -120,5 +121,6 @@ fn parse_result(v: &Value) -> anyhow::Result<Reply> {
         cache_read_tokens: n(&u["cache_read_input_tokens"]),
         cache_write_tokens: n(&u["cache_creation_input_tokens"]),
         reasoning_tokens: u["output_tokens_details"]["thinking_tokens"].as_u64().map(|t| t as u32),
+        estimated: false,
     })
 }
